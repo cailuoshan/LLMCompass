@@ -1,5 +1,6 @@
 import json, re
 from hardware_model.compute_module import (
+    MatrixRegSpec,
     VectorUnit,
     SystolicArray,
     Core,
@@ -33,47 +34,107 @@ def template_to_system(arch_specs):
     sublane_count = core_specs["sublane_count"]
     # vector unit
     vector_unit_specs = core_specs["vector_unit"]
+    vec_dtype_name = vector_unit_specs["data_type"]
+    vec_word_size = int(re.search(r"(\d+)", vec_dtype_name).group(1)) // 8
+    vec_data_type = data_type_dict.get(vec_dtype_name, data_type_dict["fp16"])
     vector_unit = VectorUnit(
         sublane_count
         * vector_unit_specs["vector_width"]
         * vector_unit_specs["flop_per_cycle"],
-        int(re.search(r"(\d+)", vector_unit_specs["data_type"]).group(1)) // 8,
-        35,
+        vec_word_size,
+        vector_unit_specs.get("flops_per_exp", 35),
         vector_unit_specs["vector_width"],
         sublane_count,
+        data_type=vec_data_type,
+        cvt_elems_per_cycle=vector_unit_specs.get("cvt_elems_per_cycle", None),
+        l1d_size=(
+            vector_unit_specs["l1d_KB"] * 1024
+            if "l1d_KB" in vector_unit_specs
+            else None
+        ),
+        l1d_bandwidth_per_cycle=vector_unit_specs.get(
+            "l1d_bandwidth_per_cycle_byte", None
+        ),
     )
-    # systolic array
+    # systolic array / matrix engine
     systolic_array_specs = core_specs["systolic_array"]
+    in_dtype_name = systolic_array_specs["data_type"]
+    out_dtype_name = systolic_array_specs.get("output_data_type", in_dtype_name)
+    in_word_size = int(re.search(r"(\d+)", in_dtype_name).group(1)) // 8
+    out_word_size = int(re.search(r"(\d+)", out_dtype_name).group(1)) // 8
     systolic_array = SystolicArray(
         systolic_array_specs["array_height"],
         systolic_array_specs["array_width"],
         systolic_array_specs["mac_per_cycle"],
-        int(re.search(r"(\d+)", systolic_array_specs["data_type"]).group(1)) // 8,
-        int(re.search(r"(\d+)", systolic_array_specs["data_type"]).group(1)) // 8,
+        in_word_size,
+        out_word_size,
+        arch_type=systolic_array_specs.get("arch_type", "systolic_array"),
+        reduce_width_byte=systolic_array_specs.get("reduce_width_byte", None),
+        pe_pipe_depth=systolic_array_specs.get("pe_pipe_depth", 0),
+        input_data_type=in_dtype_name,
+        output_data_type=out_dtype_name,
     )
+    # matrix register file (optional, for CUTE-style partitioned scratchpad)
+    matrix_reg = None
+    if "matrix_reg" in core_specs:
+        mreg_specs = core_specs["matrix_reg"]
+        matrix_reg = MatrixRegSpec(
+            tensor_mn=mreg_specs["tensor_mn"],
+            tensor_k_byte=mreg_specs["tensor_k_byte"],
+            ab_reg_count=mreg_specs["ab_reg_count"],
+            c_reg_count=mreg_specs["c_reg_count"],
+            require_full_n_tile=mreg_specs.get("require_full_n_tile", True),
+        )
     # core
     core = Core(
         vector_unit,
         systolic_array,
         sublane_count,
         core_specs["SRAM_KB"] * 1024,
+        matrix_reg=matrix_reg,
     )
     # compute module
+    overhead_preset = device_specs.get("overhead_preset", "A100")
+    l2_loader_mode = io_specs.get("l2_loader_channel_mode", "unified")
+    l2_bw_per_cycle = io_specs["global_buffer_bandwidth_per_cycle_byte"]
+    if l2_loader_mode == "multi":
+        l2_per_loader_bw = io_specs.get(
+            "l2_per_loader_bandwidth_per_cycle_byte", l2_bw_per_cycle
+        )
+    else:
+        l2_per_loader_bw = io_specs.get(
+            "l2_per_loader_bandwidth_per_cycle_byte", None
+        )
     compute_module = ComputeModule(
         core,
         compute_chiplet_specs["core_count"] * device_specs["compute_chiplet_count"],
         device_specs["frequency_Hz"],
         io_specs["global_buffer_MB"] * 1024 * 1024,
-        io_specs["global_buffer_bandwidth_per_cycle_byte"],
-        overhead_dict["A100"],
+        l2_bw_per_cycle,
+        overhead_dict[overhead_preset],
+        l2_loader_channel_mode=l2_loader_mode,
+        l2_per_loader_bandwidth_per_cycle=l2_per_loader_bw,
+        l1d_to_l2_bandwidth_per_cycle=io_specs.get(
+            "l1d_to_l2_bandwidth_per_cycle_byte", None
+        ),
+        l3_size=io_specs.get("l3_cache_MB", 0) * 1024 * 1024,
+        l3_bandwidth_per_cycle=io_specs.get("l3_bandwidth_per_cycle_byte", None),
     )
-    # io module
-    io_module = IOModule(
+    # io module (effective off-chip bandwidth bounded by AXI4 bus width if specified)
+    ddr_bandwidth = (
         io_specs["memory_channel_active_count"]
         * io_specs["pin_count_per_channel"]
         * io_specs["bandwidth_per_pin_bit"]
-        // 8,
-        1e-6,
+        // 8
+    )
+    if "axi4_bus_width_byte" in io_specs:
+        axi4_bandwidth = io_specs["axi4_bus_width_byte"] * device_specs["frequency_Hz"]
+        effective_io_bandwidth = min(ddr_bandwidth, axi4_bandwidth)
+    else:
+        effective_io_bandwidth = ddr_bandwidth
+    io_module = IOModule(
+        effective_io_bandwidth,
+        io_specs.get("memory_latency_second", 1e-6),
     )
     # memory module
     memory_module = MemoryModule(

@@ -15,8 +15,11 @@ import copy
 
 
 class BatchedMatmul(Operator):
-    def __init__(self, data_type: DataType):
+    def __init__(self, data_type: DataType, output_data_type: DataType = None):
         super().__init__(0, 0, 0, 0, data_type)
+        self.output_data_type = (
+            output_data_type if output_data_type is not None else data_type
+        )
         self.input1_shape = None
         self.input2_shape = None
         self.output_shape = None
@@ -34,43 +37,74 @@ class BatchedMatmul(Operator):
         assert self.input2_shape[-2] == self.K
         self.N = self.input2_shape[-1]
         self.output_shape = self.input1_shape[:-2] + [self.M, self.N]
-        output = Tensor(self.output_shape, self.data_type)
+        output = Tensor(self.output_shape, self.output_data_type)
         return output
 
     def roofline_model(self, pcb_module: Device):
-        matmul = Matmul(self.data_type)
-        _ = matmul(Tensor([self.M, self.K]), Tensor([self.K, self.N]))
+        matmul = Matmul(self.data_type, self.output_data_type)
+        _ = matmul(
+            Tensor([self.M, self.K], self.data_type),
+            Tensor([self.K, self.N], self.data_type),
+        )
         matmul_latency = matmul.roofline_model(pcb_module)
         self.roofline_latency = matmul_latency * self.bs
         return self.roofline_latency
 
-    # def compile_and_simulate(self, pcb_module: Device, compile_mode: str):
-    #     matmul = Matmul(self.data_type)
-    #     _ = matmul(Tensor([self.M, self.K]), Tensor([self.K, self.N]))
-    #     matmul_latency = (
-    #         matmul.compile_and_simulate(pcb_module, compile_mode)
-    #         # - pcb_module.io_module.latency * 2
-    #     )
-    #     self.latency = matmul_latency * self.bs  # + pcb_module.io_module.latency * 2
-    #     return self.latency
-
-    def compile_and_simulate(self, pcb_module: Device, compile_mode: str):
-        matmul = Matmul(self.data_type)
-        _ = matmul(Tensor([self.M, self.K]), Tensor([self.K, self.N]))
+    def compile_and_simulate(
+        self,
+        pcb_module: Device,
+        compile_mode: str,
+        residency: str = "cold_dram",
+        writeback_to_dram: bool = None,
+    ):
+        matmul1 = Matmul(self.data_type, self.output_data_type)
+        _ = matmul1(
+            Tensor([self.M, self.K], self.data_type),
+            Tensor([self.K, self.N], self.data_type),
+        )
         matmul_latency1 = (
-            matmul.compile_and_simulate(pcb_module, compile_mode) * self.bs
+            matmul1.compile_and_simulate(
+                pcb_module,
+                compile_mode,
+                residency=residency,
+                writeback_to_dram=writeback_to_dram,
+            )
+            * self.bs
         )
 
-        matmul = Matmul(self.data_type)
-        _ = matmul(
-            Tensor([self.M, self.K * self.bs]), Tensor([self.K * self.bs, self.N])
+        if compile_mode == "heuristic-XSAI":
+            self.latency = matmul_latency1
+            if getattr(matmul1, "breakdown", None) is not None:
+                bd = matmul1.breakdown
+                self.breakdown = {
+                    "op_type": "BatchedMatmul",
+                    "shape": (self.bs, self.M, self.N, self.K),
+                    "total_cycles": bd["total_cycles"] * self.bs,
+                    "latency_s": bd["latency_s"] * self.bs,
+                    "matrix_compute_cycles": bd["matrix_compute_cycles"] * self.bs,
+                    "physical_issue_groups": bd["physical_issue_groups"] * self.bs,
+                    "l2_to_mreg_cycles": bd["l2_to_mreg_cycles"] * self.bs,
+                    "l3_to_l2_cycles": bd["l3_to_l2_cycles"] * self.bs,
+                    "dram_to_l3_cycles": bd["dram_to_l3_cycles"] * self.bs,
+                    "l2_moved_bytes": bd["l2_moved_bytes"] * self.bs,
+                    "l3_moved_bytes": bd["l3_moved_bytes"] * self.bs,
+                    "dram_moved_bytes": bd["dram_moved_bytes"] * self.bs,
+                    "residency": bd["residency"],
+                    "store_dtype": bd["store_dtype"],
+                }
+            return self.latency
+
+        matmul2 = Matmul(self.data_type, self.output_data_type)
+        _ = matmul2(
+            Tensor([self.M, self.K * self.bs], self.data_type),
+            Tensor([self.K * self.bs, self.N], self.data_type),
         )
         matmul_latency2 = (
-            matmul.compile_and_simulate(pcb_module, compile_mode)
+            matmul2.compile_and_simulate(pcb_module, compile_mode)
             + (self.bs - 1)
             * self.M
             * self.N
-            * self.data_type.word_size
+            * self.output_data_type.word_size
             / pcb_module.io_module.bandwidth
         )
         self.latency = min(matmul_latency1, matmul_latency2)
@@ -120,8 +154,11 @@ class BatchedMatmul(Operator):
 
 
 class Matmul(Operator):
-    def __init__(self, data_type: DataType):
+    def __init__(self, data_type: DataType, output_data_type: DataType = None):
         super().__init__(0, 0, 0, 0, data_type)
+        self.output_data_type = (
+            output_data_type if output_data_type is not None else data_type
+        )
         self.input1_shape = None
         self.input2_shape = None
         self.output_shape = None
@@ -142,7 +179,7 @@ class Matmul(Operator):
             self.output_shape = [self.M, self.N]
         else:
             self.output_shape = self.input1_shape[:-1] + [self.N]
-        output = Tensor(self.output_shape, self.data_type)
+        output = Tensor(self.output_shape, self.output_data_type)
         self.computational_graph = self.ComputationalGraph(
             self.M, self.N, self.K, self.data_type
         )
@@ -152,9 +189,13 @@ class Matmul(Operator):
         return output
 
     def roofline_model(self, pcb_module: Device):
+        io_bytes = (
+            (self.M * self.K + self.K * self.N) * self.data_type.word_size
+            + self.M * self.N * self.output_data_type.word_size
+        )
         self.roofline_latency = max(
             self.flop_count / pcb_module.compute_module.total_systolic_array_flops,
-            self.io_count
+            io_bytes
             / min(
                 pcb_module.io_module.bandwidth,
                 pcb_module.compute_module.l2_bandwidth_per_cycle
@@ -276,12 +317,20 @@ class Matmul(Operator):
         self,
         pcb_module: Device,
         compile_mode: str = "exhaustive",
+        residency: str = "cold_dram",
+        writeback_to_dram: bool = None,
     ):
         min_cycle_count = 2**63 - 1
         best_mapping = None
         M = self.computational_graph.M
         N = self.computational_graph.N
         K = self.computational_graph.K
+        if compile_mode == "heuristic-XSAI":
+            return self._compile_and_simulate_xsai(
+                pcb_module,
+                residency=residency,
+                writeback_to_dram=writeback_to_dram,
+            )
         if (M == 1 or N == 1) and (
             compile_mode == "heuristic-GPU"
             or compile_mode == "heuristic-our-throughput"
@@ -737,6 +786,446 @@ class Matmul(Operator):
         self.best_latency = min_cycle_count / pcb_module.compute_module.clock_freq
         self.latency = self.best_latency
         # self.best_mapping.display()
+        return self.latency
+
+    @staticmethod
+    def _cute_outer_product_issue_groups(
+        m: int,
+        n: int,
+        k: int,
+        array_height: int,
+        array_width: int,
+        in_word_size: int,
+        reduce_width_byte: int,
+        tensor_mn: int = 128,
+        require_full_n_tile: bool = True,
+    ) -> int:
+        """Compute physical MatrixTE issue groups matching CUTE RTL constraints:
+        - M padded up to Matrix_MN (8) (CDataController.scala:123)
+        - N forced to full Tensor_MN (128) when require_full_n_tile=True (CDataController.scala:206)
+        - K interpreted in ReduceWidthByte (32B) reduce groups (TaskController.scala:1064)
+        """
+        m_groups = ceil(m / array_height)
+        n_eff = tensor_mn if require_full_n_tile else ceil(n / array_width) * array_width
+        n_groups = ceil(n_eff / array_width)
+        k_groups = max(1, ceil(k * in_word_size / reduce_width_byte))
+        return m_groups * n_groups * k_groups
+
+    def _simulate_xsai_l2_tile(
+        self,
+        m_tile: int,
+        n_tile: int,
+        k_tile: int,
+        l1_tile_M: int,
+        l1_tile_N: int,
+        l1_tile_K: int,
+        has_prev_k: bool,
+        is_final_k: bool,
+        pcb_module: Device,
+    ):
+        """Simulate a single Private L2 tile executing on CUTE MatrixTE + MatrixReg.
+
+        - ABMatrixReg double-buffering requires ab_reg_count >= 4 (2 active + 2 prefetch).
+        - CMatrixReg writeback overlap across (m, n) tiles requires c_reg_count >= 2.
+        - Accumulator C uses acc_ws (4B FP32) inside MatrixReg and for intermediate K-reduction;
+          final output writeback uses store_ws (self.output_data_type.word_size).
+        """
+        cm = pcb_module.compute_module
+        sa = cm.core.systolic_array
+        mreg = cm.core.matrix_reg
+        in_ws = sa.input_word_size
+        acc_ws = sa.output_word_size
+        store_ws = self.output_data_type.word_size
+        c_write_ws = store_ws if is_final_k else acc_ws
+        reduce_width_byte = (
+            sa.reduce_width_byte
+            if sa.reduce_width_byte is not None
+            else sa.mac_per_cycle * in_ws
+        )
+        tensor_mn = mreg.tensor_mn if mreg is not None else 128
+        require_full_n = mreg.require_full_n_tile if mreg is not None else True
+        can_ab_db = (mreg.ab_reg_count >= 4) if mreg is not None else True
+        can_c_db = (mreg.c_reg_count >= 2) if mreg is not None else True
+
+        per_bw = cm.l2_per_loader_bandwidth_per_cycle
+        agg_bw = cm.l2_bandwidth_per_cycle
+
+        num_m = ceil(m_tile / l1_tile_M)
+        num_n = ceil(n_tile / l1_tile_N)
+        num_k = ceil(k_tile / l1_tile_K)
+
+        total_cycles = 0
+        total_compute_cycles = 0
+        total_issue_groups = 0
+        total_l2_io_cycles = 0
+        total_l2_moved_bytes = 0
+        prev_c_write_cycles = 0
+
+        for mi in range(num_m):
+            m_cur = l1_tile_M if (mi + 1) * l1_tile_M <= m_tile else m_tile - mi * l1_tile_M
+            for ni in range(num_n):
+                n_cur = l1_tile_N if (ni + 1) * l1_tile_N <= n_tile else n_tile - ni * l1_tile_N
+
+                c_init_bytes = (m_cur * n_cur * acc_ws) if has_prev_k else 0
+                c_init_read_cycles = ceil(c_init_bytes / per_bw) if has_prev_k else 0
+                prev_compute_cycles = 0
+                tile_body_cycles = c_init_read_cycles
+                total_l2_io_cycles += c_init_read_cycles
+                total_l2_moved_bytes += c_init_bytes
+
+                for ki in range(num_k):
+                    k_cur = (
+                        l1_tile_K
+                        if (ki + 1) * l1_tile_K <= k_tile
+                        else k_tile - ki * l1_tile_K
+                    )
+                    a_bytes = m_cur * k_cur * in_ws
+                    b_bytes = k_cur * n_cur * in_ws
+                    read_cycles = max(
+                        ceil(a_bytes / per_bw),
+                        ceil(b_bytes / per_bw),
+                        ceil((a_bytes + b_bytes) / agg_bw),
+                    )
+                    issue_groups = self._cute_outer_product_issue_groups(
+                        m_cur,
+                        n_cur,
+                        k_cur,
+                        sa.array_height,
+                        sa.array_width,
+                        in_ws,
+                        reduce_width_byte,
+                        tensor_mn=tensor_mn,
+                        require_full_n_tile=require_full_n,
+                    )
+                    pipe_add = sa.pe_pipe_depth if ki == num_k - 1 else 0
+                    comp_cycles = issue_groups + pipe_add
+
+                    total_issue_groups += issue_groups
+                    total_compute_cycles += comp_cycles
+                    total_l2_io_cycles += read_cycles
+                    total_l2_moved_bytes += a_bytes + b_bytes
+
+                    if ki == 0:
+                        tile_body_cycles += read_cycles
+                    else:
+                        if can_ab_db:
+                            tile_body_cycles += max(read_cycles, prev_compute_cycles)
+                        else:
+                            tile_body_cycles += read_cycles + prev_compute_cycles
+                    prev_compute_cycles = comp_cycles
+
+                tile_body_cycles += prev_compute_cycles
+
+                c_write_bytes = m_cur * n_cur * c_write_ws
+                c_write_cycles = ceil(c_write_bytes / per_bw)
+                total_l2_io_cycles += c_write_cycles
+                total_l2_moved_bytes += c_write_bytes
+
+                if can_c_db:
+                    # Previous (m, n) tile's C writeback overlaps with current tile's load+compute
+                    total_cycles += max(prev_c_write_cycles, tile_body_cycles)
+                    prev_c_write_cycles = c_write_cycles
+                else:
+                    total_cycles += tile_body_cycles + c_write_cycles
+
+        if can_c_db:
+            total_cycles += prev_c_write_cycles
+
+        return (
+            total_cycles,
+            total_compute_cycles,
+            total_issue_groups,
+            total_l2_io_cycles,
+            total_l2_moved_bytes,
+        )
+
+    def _compile_and_simulate_xsai(
+        self,
+        pcb_module: Device,
+        residency: str = "cold_dram",
+        writeback_to_dram: bool = None,
+    ):
+        """Architectural upper-bound simulator for single-core XSAI (CUTE + L2 + L3 + DRAM)."""
+        M = self.computational_graph.M
+        N = self.computational_graph.N
+        K = self.computational_graph.K
+
+        cm = pcb_module.compute_module
+        sa = cm.core.systolic_array
+        mreg = cm.core.matrix_reg
+
+        # Strict input dtype check: prevent silently timing unsupported precisions (e.g. fp16 on bf16-only CUTE)
+        if sa.input_data_type is not None and self.data_type.name != sa.input_data_type:
+            raise ValueError(
+                f"XSAI MatrixTE expects input data_type='{sa.input_data_type}', "
+                f"got '{self.data_type.name}'"
+            )
+        if residency not in ("cold_dram", "l3_warm", "l2_warm"):
+            raise ValueError(
+                f"Unsupported residency '{residency}', expected 'cold_dram', 'l3_warm', or 'l2_warm'"
+            )
+        if writeback_to_dram is None:
+            writeback_to_dram = residency == "cold_dram"
+
+        in_ws = sa.input_word_size
+        acc_ws = sa.output_word_size
+        store_ws = self.output_data_type.word_size
+
+        # L1 (MatrixReg) hardware limits: ABMatrixReg (128 x 64B), CMatrixReg (128 x 128 x 4B)
+        max_l1_m = mreg.tensor_mn if mreg is not None else 128
+        max_l1_n = mreg.tensor_mn if mreg is not None else 128
+        max_l1_k = (mreg.tensor_k_byte // in_ws) if mreg is not None else 32
+
+        l1_tile_M = min(M, max_l1_m)
+        l1_tile_N = min(N, max_l1_n)
+        l1_tile_K = min(K, max_l1_k)
+
+        dram_bw_per_cycle = pcb_module.io_module.bandwidth / cm.clock_freq
+        l3_size = cm.l3_size
+        l3_bw_per_cycle = (
+            cm.l3_bandwidth_per_cycle
+            if cm.l3_bandwidth_per_cycle is not None
+            else dram_bw_per_cycle
+        )
+
+        # Search L2 tile dimensions fitting in Private L2 (2 MB) with mixed precision
+        l2_candidates_m = sorted(
+            {min(M, v) for v in [l1_tile_M, 128, 256, 384, 512, M] if v >= l1_tile_M or v == M}
+        )
+        l2_candidates_n = sorted(
+            {min(N, v) for v in [l1_tile_N, 128, 256, 384, 512, N] if v >= l1_tile_N or v == N}
+        )
+        l2_candidates_k = sorted(
+            {min(K, v) for v in [l1_tile_K, 64, 128, 256, 512, 1024, K] if v >= l1_tile_K or v == K}
+        )
+
+        total_a_bytes = M * K * in_ws
+        total_b_bytes = K * N * in_ws
+        total_c_store_bytes = M * N * store_ws
+        total_ws_bytes = total_a_bytes + total_b_bytes + M * N * acc_ws
+
+        best_total_cycles = 2**63 - 1
+        best_breakdown = None
+        best_mapping = None
+
+        for l2_M in l2_candidates_m:
+            for l2_N in l2_candidates_n:
+                for l2_K in l2_candidates_k:
+                    l2_ws = l2_M * l2_K * in_ws + l2_K * l2_N * in_ws + l2_M * l2_N * acc_ws
+                    if l2_ws > cm.l2_size:
+                        continue
+                    is_l2_db = l2_ws <= (cm.l2_size // 2)
+
+                    # Determine explicit L3 tiling coupled to (l2_M, l2_N, l2_K)
+                    if l3_size > 0 and total_ws_bytes > l3_size:
+                        # Grow L3 tile as multiples of L2 tile while fitting in l3_size
+                        l3_M = l2_M
+                        l3_N = l2_N
+                        l3_K = l2_K
+                        while True:
+                            grew = False
+                            for dim in ("K", "M", "N"):
+                                cand_m = min(M, l3_M + l2_M) if dim == "M" and l3_M < M else l3_M
+                                cand_n = min(N, l3_N + l2_N) if dim == "N" and l3_N < N else l3_N
+                                cand_k = min(K, l3_K + l2_K) if dim == "K" and l3_K < K else l3_K
+                                if (cand_m, cand_n, cand_k) == (l3_M, l3_N, l3_K):
+                                    continue
+                                cand_ws = (
+                                    cand_m * cand_k * in_ws
+                                    + cand_k * cand_n * in_ws
+                                    + cand_m * cand_n * acc_ws
+                                )
+                                if cand_ws <= l3_size:
+                                    l3_M, l3_N, l3_K = cand_m, cand_n, cand_k
+                                    grew = True
+                            if not grew:
+                                break
+                    else:
+                        l3_M, l3_N, l3_K = M, N, K
+
+                    num_l3_m = ceil(M / l3_M)
+                    num_l3_n = ceil(N / l3_N)
+                    num_l3_k = ceil(K / l3_K)
+
+                    l2_resident_full = (
+                        residency == "l2_warm" and total_ws_bytes <= cm.l2_size
+                    )
+                    l3_resident_full = (
+                        residency == "l3_warm"
+                        and (l3_size == 0 or total_ws_bytes <= l3_size)
+                    )
+
+                    tile_cache = {}
+                    total_onchip_cycles = 0
+                    sum_compute_cycles = 0
+                    sum_issue_groups = 0
+                    sum_l2_mreg_cycles = 0
+                    sum_l2_moved_bytes = 0
+                    sum_l3_l2_cycles = 0
+                    sum_l3_moved_bytes = 0
+                    sum_dram_bytes = 0
+
+                    prev_l3_m = prev_l3_n = prev_l3_k = -1
+
+                    for l3_mi in range(num_l3_m):
+                        m_l3_cur = l3_M if (l3_mi + 1) * l3_M <= M else M - l3_mi * l3_M
+                        for l3_ni in range(num_l3_n):
+                            n_l3_cur = l3_N if (l3_ni + 1) * l3_N <= N else N - l3_ni * l3_N
+                            for l3_ki in range(num_l3_k):
+                                k_l3_cur = l3_K if (l3_ki + 1) * l3_K <= K else K - l3_ki * l3_K
+
+                                # Explicit L3 <-> DRAM traffic for this L3 tile
+                                if l2_resident_full or l3_resident_full:
+                                    if writeback_to_dram and l3_ki == num_l3_k - 1:
+                                        sum_dram_bytes += m_l3_cur * n_l3_cur * store_ws
+                                else:
+                                    if not (l3_mi == prev_l3_m and l3_ki == prev_l3_k):
+                                        sum_dram_bytes += m_l3_cur * k_l3_cur * in_ws
+                                    if not (l3_ni == prev_l3_n and l3_ki == prev_l3_k):
+                                        sum_dram_bytes += k_l3_cur * n_l3_cur * in_ws
+                                    if l3_ki > 0 and not (l3_mi == prev_l3_m and l3_ni == prev_l3_n):
+                                        sum_dram_bytes += m_l3_cur * n_l3_cur * acc_ws
+                                    if l3_ki == num_l3_k - 1:
+                                        if writeback_to_dram:
+                                            sum_dram_bytes += m_l3_cur * n_l3_cur * store_ws
+                                    else:
+                                        # Partial C stays in L3 across consecutive l3_ki when same (l3_mi, l3_ni)
+                                        pass
+
+                                # Inner L2 tiles within this L3 tile
+                                num_l2_m = ceil(m_l3_cur / l2_M)
+                                num_l2_n = ceil(n_l3_cur / l2_N)
+                                num_l2_k = ceil(k_l3_cur / l2_K)
+
+                                l3_tile_exec_cycles = 0
+                                prev_m = prev_n = prev_k = -1
+                                prev_tile_exec = 0
+
+                                for mi in range(num_l2_m):
+                                    m_cur = l2_M if (mi + 1) * l2_M <= m_l3_cur else m_l3_cur - mi * l2_M
+                                    for ni in range(num_l2_n):
+                                        n_cur = l2_N if (ni + 1) * l2_N <= n_l3_cur else n_l3_cur - ni * l2_N
+                                        for ki in range(num_l2_k):
+                                            k_cur = l2_K if (ki + 1) * l2_K <= k_l3_cur else k_l3_cur - ki * l2_K
+                                            has_prev_k = (l3_ki > 0) or (ki > 0)
+                                            is_final_k = (l3_ki == num_l3_k - 1) and (ki == num_l2_k - 1)
+                                            key = (m_cur, n_cur, k_cur, has_prev_k, is_final_k)
+                                            if key not in tile_cache:
+                                                tile_cache[key] = self._simulate_xsai_l2_tile(
+                                                    m_cur,
+                                                    n_cur,
+                                                    k_cur,
+                                                    min(m_cur, l1_tile_M),
+                                                    min(n_cur, l1_tile_N),
+                                                    min(k_cur, l1_tile_K),
+                                                    has_prev_k,
+                                                    is_final_k,
+                                                    pcb_module,
+                                                )
+                                            (
+                                                cur_exec,
+                                                cur_comp,
+                                                cur_groups,
+                                                cur_l2_io,
+                                                cur_l2_bytes,
+                                            ) = tile_cache[key]
+                                            sum_compute_cycles += cur_comp
+                                            sum_issue_groups += cur_groups
+                                            sum_l2_mreg_cycles += cur_l2_io
+                                            sum_l2_moved_bytes += cur_l2_bytes
+
+                                            # L3 <-> L2 (CHI 32 B/cyc) traffic
+                                            if l2_resident_full:
+                                                read_bytes = 0
+                                                write_bytes = (
+                                                    m_cur * n_cur * store_ws
+                                                    if (writeback_to_dram and is_final_k)
+                                                    else 0
+                                                )
+                                            else:
+                                                read_bytes = 0
+                                                if not (mi == prev_m and ki == prev_k):
+                                                    read_bytes += m_cur * k_cur * in_ws
+                                                if not (ni == prev_n and ki == prev_k):
+                                                    read_bytes += k_cur * n_cur * in_ws
+                                                if has_prev_k and not (mi == prev_m and ni == prev_n):
+                                                    read_bytes += m_cur * n_cur * acc_ws
+                                                write_bytes = (
+                                                    m_cur * n_cur * (store_ws if is_final_k else acc_ws)
+                                                    if ki == num_l2_k - 1
+                                                    else 0
+                                                )
+
+                                            cur_l3_read = ceil(read_bytes / l3_bw_per_cycle) if read_bytes > 0 else 0
+                                            cur_l3_write = ceil(write_bytes / l3_bw_per_cycle) if write_bytes > 0 else 0
+                                            sum_l3_l2_cycles += cur_l3_read + cur_l3_write
+                                            sum_l3_moved_bytes += read_bytes + write_bytes
+
+                                            if prev_m == -1:
+                                                l3_tile_exec_cycles += cur_l3_read
+                                            else:
+                                                if is_l2_db:
+                                                    l3_tile_exec_cycles += max(cur_l3_read, prev_tile_exec)
+                                                else:
+                                                    l3_tile_exec_cycles += cur_l3_read + prev_tile_exec
+                                            prev_tile_exec = cur_exec + cur_l3_write
+                                            prev_m, prev_n, prev_k = mi, ni, ki
+
+                                l3_tile_exec_cycles += prev_tile_exec
+                                total_onchip_cycles += l3_tile_exec_cycles
+                                prev_l3_m, prev_l3_n, prev_l3_k = l3_mi, l3_ni, l3_ki
+
+                    dram_io_cycles = (
+                        ceil(sum_dram_bytes / dram_bw_per_cycle)
+                        if sum_dram_bytes > 0
+                        else 0
+                    )
+                    total_cycles = max(total_onchip_cycles, dram_io_cycles)
+
+                    if total_cycles < best_total_cycles:
+                        best_total_cycles = total_cycles
+                        best_mapping = self.Mapping(
+                            l2_M,
+                            l2_N,
+                            l2_K,
+                            is_l2_db,
+                            l1_tile_M,
+                            l1_tile_N,
+                            l1_tile_K,
+                            "mnk",
+                            "mnk",
+                            1,
+                            1,
+                            1,
+                            "os",
+                        )
+                        best_breakdown = {
+                            "op_type": "Matmul",
+                            "shape": (M, N, K),
+                            "total_cycles": total_cycles,
+                            "latency_s": total_cycles / cm.clock_freq,
+                            "matrix_compute_cycles": sum_compute_cycles,
+                            "physical_issue_groups": sum_issue_groups,
+                            "l2_to_mreg_cycles": sum_l2_mreg_cycles,
+                            "l3_to_l2_cycles": sum_l3_l2_cycles,
+                            "dram_to_l3_cycles": dram_io_cycles,
+                            "l2_moved_bytes": sum_l2_moved_bytes,
+                            "l3_moved_bytes": sum_l3_moved_bytes,
+                            "dram_moved_bytes": sum_dram_bytes,
+                            "residency": residency,
+                            "store_dtype": self.output_data_type.name,
+                        }
+
+        if best_breakdown is None:
+            raise RuntimeError(
+                f"XSAI Matmul could not find valid L2 tile for shape ({M}, {N}, {K})"
+            )
+
+        self.best_mapping = best_mapping
+        self.best_cycle_count = best_total_cycles
+        self.best_latency = best_total_cycles / cm.clock_freq
+        self.latency = self.best_latency
+        self.breakdown = best_breakdown
         return self.latency
 
     def simulate(

@@ -8,9 +8,10 @@ from software_model.matmul import Matmul, BatchedMatmul
 from software_model.softmax import Softmax
 from software_model.layernorm import LayerNorm
 from software_model.gelu import GeLU
+from software_model.quant_dequant import DtypeCast
 
 
-from software_model.utils import Tensor, DataType
+from software_model.utils import Tensor, DataType, data_type_dict
 from software_model.communication_primitives import AllReduceMultiPCB
 from math import ceil
 from typing import List
@@ -191,39 +192,74 @@ class TransformerBlockInitComputationTP(Operator):
         )
         return self.roofline_latency
 
-    def compile_and_simulate(self, system: System, compile_mode: str):
+    def compile_and_simulate(
+        self,
+        system: System,
+        compile_mode: str,
+        enable_bf16_cast=None,
+        residency: str = "cold_dram",
+        writeback_to_dram: bool = None,
+    ):
         device = system.device
         interconnect = system.interconnect
+        sa = device.compute_module.core.systolic_array
+        if enable_bf16_cast is None:
+            enable_bf16_cast = (
+                compile_mode == "heuristic-XSAI"
+                and sa.output_word_size > sa.input_word_size
+            )
+
+        # Align Matmul store dtype with producer/consumer boundary:
+        # - enable_bf16_cast=True: Matmul stores FP32 (4B), followed by explicit DtypeCast(fp32->bf16)
+        # - enable_bf16_cast=False: fused store directly writes self.data_type (BF16, 2B)
+        store_dtype = (
+            data_type_dict["fp32"] if enable_bf16_cast else self.data_type
+        )
+        for mm_op in (
+            self.Q_proj,
+            self.Q_mul_K,
+            self.A_mul_V,
+            self.H_matmul0,
+            self.H_matmul1,
+            self.H_matmul2,
+        ):
+            mm_op.output_data_type = store_dtype
+
+        xsai_kwargs = (
+            {"residency": residency, "writeback_to_dram": writeback_to_dram}
+            if compile_mode == "heuristic-XSAI"
+            else {}
+        )
 
         # matmul
         print("simulating qkv")
         qkv_latency = 3 * (
-            self.Q_proj.compile_and_simulate(device, compile_mode)
+            self.Q_proj.compile_and_simulate(device, compile_mode, **xsai_kwargs)
             + device.compute_module.overhead.matmul
         )
         print("simulating q_mul_k")
         q_mul_k_latency = (
-            self.Q_mul_K.compile_and_simulate(device, compile_mode)
+            self.Q_mul_K.compile_and_simulate(device, compile_mode, **xsai_kwargs)
             + device.compute_module.overhead.matmul
         )
         print("simulating a_mul_v")
         a_mul_v_latency = (
-            self.A_mul_V.compile_and_simulate(device, compile_mode)
+            self.A_mul_V.compile_and_simulate(device, compile_mode, **xsai_kwargs)
             + device.compute_module.overhead.matmul
         )
         print("simulating h_matmul0")
         h_matmul0_latency = (
-            self.H_matmul0.compile_and_simulate(device, compile_mode)
+            self.H_matmul0.compile_and_simulate(device, compile_mode, **xsai_kwargs)
             + device.compute_module.overhead.matmul
         )
         print("simulating h1_matmul1")
         h1_matmul1_latency = (
-            self.H_matmul1.compile_and_simulate(device, compile_mode)
+            self.H_matmul1.compile_and_simulate(device, compile_mode, **xsai_kwargs)
             + device.compute_module.overhead.matmul
         )
         print("simulating h2_matmul2")
         h2_matmul2_latency = (
-            self.H_matmul2.compile_and_simulate(device, compile_mode)
+            self.H_matmul2.compile_and_simulate(device, compile_mode, **xsai_kwargs)
             + device.compute_module.overhead.matmul
         )
         print("finish matmul simulation")
@@ -237,13 +273,40 @@ class TransformerBlockInitComputationTP(Operator):
             + h2_matmul2_latency
         )
 
+        # FP32 accumulator -> BF16 cast after each Matmul (when non-fused)
+        cast_total_latency = 0.0
+        cast_entries = []
+        if enable_bf16_cast:
+            cast_specs = [
+                ("QKV_cast(fp32->bf16)", self.Q_proj.output_shape, 3),
+                ("QK_cast(fp32->bf16)", self.Q_mul_K.output_shape, 1),
+                ("AV_cast(fp32->bf16)", self.A_mul_V.output_shape, 1),
+                ("O_proj_cast(fp32->bf16)", self.H_matmul0.output_shape, 1),
+                ("FFN_up_cast(fp32->bf16)", self.H_matmul1.output_shape, 1),
+                ("FFN_down_cast(fp32->bf16)", self.H_matmul2.output_shape, 1),
+            ]
+            for cname, cshape, cnt in cast_specs:
+                cast_op = DtypeCast(data_type_dict["fp32"], self.data_type)
+                _ = cast_op(Tensor(cshape, data_type_dict["fp32"]))
+                clat = (
+                    cast_op.compile_and_simulate(device, compile_mode, **xsai_kwargs)
+                    * cnt
+                )
+                cast_total_latency += clat
+                bd = dict(cast_op.breakdown)
+                bd["name"] = cname
+                bd["count"] = cnt
+                bd["total_cycles"] = bd["total_cycles"] * cnt
+                bd["latency_s"] = clat
+                cast_entries.append(bd)
+
         # normalization
         softmax_latency = (
-            self.A_softmax.compile_and_simulate(device, compile_mode)
+            self.A_softmax.compile_and_simulate(device, compile_mode, **xsai_kwargs)
             + device.compute_module.overhead.softmax
         )
         layernorm_latency = (
-            self.layer_norm0.compile_and_simulate(device, compile_mode)
+            self.layer_norm0.compile_and_simulate(device, compile_mode, **xsai_kwargs)
             + device.compute_module.overhead.layernorm
         )
 
@@ -251,7 +314,7 @@ class TransformerBlockInitComputationTP(Operator):
 
         # gelu
         gelu_latency = (
-            self.H_gelu.compile_and_simulate(device, compile_mode)
+            self.H_gelu.compile_and_simulate(device, compile_mode, **xsai_kwargs)
             + device.compute_module.overhead.gelu
         )
 
@@ -263,25 +326,42 @@ class TransformerBlockInitComputationTP(Operator):
             allreduce_latency = 0
             allreduce_total_latency = 0
 
-        # others
-
-        # print
-        # print("breakdown:")
-        # print(
-        #     f"{qkv_latency}\n{q_mul_k_latency}\n{a_mul_v_latency}\n{h_matmul0_latency}\n{h1_matmul1_latency}\n{h2_matmul2_latency}\n{softmax_latency}\n{layernorm_latency}\n{layernorm_latency}\n{gelu_latency}\n{allreduce_latency}\n{allreduce_latency}\n"
-        # )
-        # print("total:")
-        # print(
-        #     f"{matmul_total_latency}\n{normlization_total_latency}\n{gelu_latency}\n{allreduce_total_latency}\n"
-        # )
         self.latency = (
             matmul_total_latency
+            + cast_total_latency
             + normlization_total_latency
             + gelu_latency
             + allreduce_total_latency
         )
         self.simluate_log = f"{qkv_latency}, {q_mul_k_latency}, {a_mul_v_latency}, {h_matmul0_latency}, {h1_matmul1_latency}, {h2_matmul2_latency}, {softmax_latency}, {layernorm_latency}, {layernorm_latency}, {gelu_latency}, {allreduce_latency}, {allreduce_latency}"
+
+        # Collect structured operator breakdown when available (XSAI mode)
+        self.breakdown_report = []
+        op_items = [
+            ("QKV_proj", self.Q_proj, 3, qkv_latency),
+            ("Q_mul_K", self.Q_mul_K, 1, q_mul_k_latency),
+            ("A_softmax", self.A_softmax, 1, softmax_latency),
+            ("A_mul_V", self.A_mul_V, 1, a_mul_v_latency),
+            ("O_proj", self.H_matmul0, 1, h_matmul0_latency),
+            ("LayerNorm", self.layer_norm0, 2, layernorm_latency * 2),
+            ("FFN_up", self.H_matmul1, 1, h1_matmul1_latency),
+            ("GeLU", self.H_gelu, 1, gelu_latency),
+            ("FFN_down", self.H_matmul2, 1, h2_matmul2_latency),
+        ]
+        for name, op, cnt, lat in op_items:
+            bd = getattr(op, "breakdown", None)
+            if bd is not None:
+                entry = dict(bd)
+                entry["name"] = name
+                entry["count"] = cnt
+                entry["total_cycles"] = bd["total_cycles"] * cnt
+                entry["latency_s"] = lat
+                self.breakdown_report.append(entry)
+        self.breakdown_report.extend(cast_entries)
         return self.latency
+
+    def get_breakdown_report(self):
+        return getattr(self, "breakdown_report", [])
 
     def run_on_gpu(self):
         # matmul
@@ -548,39 +628,65 @@ class TransformerBlockAutoRegressionTP(Operator):
         self.roofline_log = f"{qkv_latency}, {q_mul_k_latency}, {a_mul_v_latency}, {h_matmul0_latency}, {h1_matmul1_latency}, {h2_matmul2_latency}, {softmax_latency}, {layernorm_latency}, {layernorm_latency}, {gelu_latency}, {allreduce_latency}, {allreduce_latency}"
         return self.roofline_latency
 
-    def compile_and_simulate(self, system: System, compile_mode: str):
+    def compile_and_simulate(
+        self,
+        system: System,
+        compile_mode: str,
+        enable_bf16_cast=None,
+        residency: str = "cold_dram",
+        writeback_to_dram: bool = None,
+    ):
         pcb = system.device
         interconnect = system.interconnect
+        sa = pcb.compute_module.core.systolic_array
+        if enable_bf16_cast is None:
+            enable_bf16_cast = (
+                compile_mode == "heuristic-XSAI"
+                and sa.output_word_size > sa.input_word_size
+            )
+
+        store_dtype = (
+            data_type_dict["fp32"] if enable_bf16_cast else self.data_type
+        )
+        for mm_op in (
+            self.Q_proj,
+            self.Q_mul_K,
+            self.A_mul_V,
+            self.H_matmul0,
+            self.H_matmul1,
+            self.H_matmul2,
+        ):
+            mm_op.output_data_type = store_dtype
+
+        xsai_kwargs = (
+            {"residency": residency, "writeback_to_dram": writeback_to_dram}
+            if compile_mode == "heuristic-XSAI"
+            else {}
+        )
 
         # matmul
-        # print("simulating qkv")
         qkv_latency = 3 * (
-            self.Q_proj.compile_and_simulate(pcb, compile_mode)
+            self.Q_proj.compile_and_simulate(pcb, compile_mode, **xsai_kwargs)
             + pcb.compute_module.overhead.matmul
         )
-        # print("simulating q_mul_k")
         q_mul_k_latency = (
-            self.Q_mul_K.compile_and_simulate(pcb, compile_mode)
+            self.Q_mul_K.compile_and_simulate(pcb, compile_mode, **xsai_kwargs)
             + pcb.compute_module.overhead.matmul
         )
-        # print("simulating a_mul_v")
         a_mul_v_latency = (
-            self.A_mul_V.compile_and_simulate(pcb, compile_mode)
+            self.A_mul_V.compile_and_simulate(pcb, compile_mode, **xsai_kwargs)
             + pcb.compute_module.overhead.matmul
         )
-        # print("simulating h_matmul0")
         h_matmul0_latency = (
-            self.H_matmul0.compile_and_simulate(pcb, compile_mode)
+            self.H_matmul0.compile_and_simulate(pcb, compile_mode, **xsai_kwargs)
             + pcb.compute_module.overhead.matmul
         )
-        # print("simulating h1_matmul1")
         h1_matmul1_latency = (
-            self.H_matmul1.compile_and_simulate(pcb, compile_mode)
+            self.H_matmul1.compile_and_simulate(pcb, compile_mode, **xsai_kwargs)
             + pcb.compute_module.overhead.matmul
         )
-        # print("simulating h2_matmul2")
         h2_matmul2_latency = (
-            self.H_matmul2.compile_and_simulate(pcb, compile_mode)
+            self.H_matmul2.compile_and_simulate(pcb, compile_mode, **xsai_kwargs)
             + pcb.compute_module.overhead.matmul
         )
 
@@ -593,13 +699,40 @@ class TransformerBlockAutoRegressionTP(Operator):
             + h2_matmul2_latency
         )
 
+        # FP32 accumulator -> BF16 cast after each Matmul (when non-fused)
+        cast_total_latency = 0.0
+        cast_entries = []
+        if enable_bf16_cast:
+            cast_specs = [
+                ("QKV_cast(fp32->bf16)", self.Q_proj.output_shape, 3),
+                ("QK_cast(fp32->bf16)", self.Q_mul_K.output_shape, 1),
+                ("AV_cast(fp32->bf16)", self.A_mul_V.output_shape, 1),
+                ("O_proj_cast(fp32->bf16)", self.H_matmul0.output_shape, 1),
+                ("FFN_up_cast(fp32->bf16)", self.H_matmul1.output_shape, 1),
+                ("FFN_down_cast(fp32->bf16)", self.H_matmul2.output_shape, 1),
+            ]
+            for cname, cshape, cnt in cast_specs:
+                cast_op = DtypeCast(data_type_dict["fp32"], self.data_type)
+                _ = cast_op(Tensor(cshape, data_type_dict["fp32"]))
+                clat = (
+                    cast_op.compile_and_simulate(pcb, compile_mode, **xsai_kwargs)
+                    * cnt
+                )
+                cast_total_latency += clat
+                bd = dict(cast_op.breakdown)
+                bd["name"] = cname
+                bd["count"] = cnt
+                bd["total_cycles"] = bd["total_cycles"] * cnt
+                bd["latency_s"] = clat
+                cast_entries.append(bd)
+
         # normalization
         softmax_latency = (
-            self.A_softmax.compile_and_simulate(pcb, compile_mode)
+            self.A_softmax.compile_and_simulate(pcb, compile_mode, **xsai_kwargs)
             + pcb.compute_module.overhead.softmax
         )
         layernorm_latency = (
-            self.layer_norm0.compile_and_simulate(pcb, compile_mode)
+            self.layer_norm0.compile_and_simulate(pcb, compile_mode, **xsai_kwargs)
             + pcb.compute_module.overhead.layernorm
         )
 
@@ -607,7 +740,7 @@ class TransformerBlockAutoRegressionTP(Operator):
 
         # gelu
         gelu_latency = (
-            self.H_gelu.compile_and_simulate(pcb, compile_mode)
+            self.H_gelu.compile_and_simulate(pcb, compile_mode, **xsai_kwargs)
             + pcb.compute_module.overhead.gelu
         )
 
@@ -619,25 +752,41 @@ class TransformerBlockAutoRegressionTP(Operator):
             allreduce_latency = 0
             allreduce_total_latency = 0
 
-        # others
-
-        # print
-        # print("breakdown:")
-        # print(
-        #     f"{qkv_latency}\n{q_mul_k_latency}\n{a_mul_v_latency}\n{h_matmul0_latency}\n{h1_matmul1_latency}\n{h2_matmul2_latency}\n{softmax_latency}\n{layernorm_latency}\n{layernorm_latency}\n{gelu_latency}\n{allreduce_latency}\n{allreduce_latency}\n"
-        # )
-        # print("total:")
-        # print(
-        #     f"{matmul_total_latency}\n{normlization_total_latency}\n{gelu_latency}\n{allreduce_total_latency}\n"
-        # )
         self.latency = (
             matmul_total_latency
+            + cast_total_latency
             + normlization_total_latency
             + gelu_latency
             + allreduce_total_latency
         )
         self.simluate_log = f"{qkv_latency}, {q_mul_k_latency}, {a_mul_v_latency}, {h_matmul0_latency}, {h1_matmul1_latency}, {h2_matmul2_latency}, {softmax_latency}, {layernorm_latency}, {layernorm_latency}, {gelu_latency}, {allreduce_latency}, {allreduce_latency}"
+
+        self.breakdown_report = []
+        op_items = [
+            ("QKV_proj", self.Q_proj, 3, qkv_latency),
+            ("Q_mul_K", self.Q_mul_K, 1, q_mul_k_latency),
+            ("A_softmax", self.A_softmax, 1, softmax_latency),
+            ("A_mul_V", self.A_mul_V, 1, a_mul_v_latency),
+            ("O_proj", self.H_matmul0, 1, h_matmul0_latency),
+            ("LayerNorm", self.layer_norm0, 2, layernorm_latency * 2),
+            ("FFN_up", self.H_matmul1, 1, h1_matmul1_latency),
+            ("GeLU", self.H_gelu, 1, gelu_latency),
+            ("FFN_down", self.H_matmul2, 1, h2_matmul2_latency),
+        ]
+        for name, op, cnt, lat in op_items:
+            bd = getattr(op, "breakdown", None)
+            if bd is not None:
+                entry = dict(bd)
+                entry["name"] = name
+                entry["count"] = cnt
+                entry["total_cycles"] = bd["total_cycles"] * cnt
+                entry["latency_s"] = lat
+                self.breakdown_report.append(entry)
+        self.breakdown_report.extend(cast_entries)
         return self.latency
+
+    def get_breakdown_report(self):
+        return getattr(self, "breakdown_report", [])
 
     def run_on_gpu(self):
         # matmul
