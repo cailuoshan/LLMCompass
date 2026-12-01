@@ -4,12 +4,27 @@ from utils import size
 
 
 class DataType:
-    def __init__(self, name: str, word_size: int) -> None:
+    def __init__(
+        self,
+        name: str,
+        word_size: float,
+        block_elements: int = 1,
+        block_bytes: int = None,
+    ) -> None:
         self.name = name
-        self.word_size:int = word_size
+        self.word_size = word_size
+        self.block_elements = block_elements
+        self.block_bytes = block_bytes if block_bytes is not None else int(word_size)
+
+    def num_bytes(self, num_elements: int) -> int:
+        if self.block_elements > 1:
+            return ceil(num_elements / self.block_elements) * self.block_bytes
+        return int(ceil(num_elements * self.word_size))
 
 data_type_dict = {
     "int8": DataType("int8", 1),
+    "int32": DataType("int32", 4),
+    "q8_0": DataType("q8_0", 34 / 32, block_elements=32, block_bytes=34),
     "fp16": DataType("fp16", 2),
     "bf16": DataType("bf16", 2),
     "fp32": DataType("fp32", 4),
@@ -22,6 +37,10 @@ class Tensor:
         self.shape = shape
         self.size = size(shape)
         self.data_type = data_type
+
+    @property
+    def num_bytes(self) -> int:
+        return self.data_type.num_bytes(self.size)
 
 
 def calc_xsai_offchip_io_cycles(

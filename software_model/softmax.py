@@ -14,12 +14,14 @@ class Softmax(Operator):
     def __init__(self, data_type: DataType):
         super().__init__(0, 0, 0, 0, data_type)
         self.shape = None
+        self.mask_bytes = 0
 
-    def __call__(self, input: Tensor) -> Tensor:
+    def __call__(self, input: Tensor, mask: Tensor = None) -> Tensor:
         assert self.data_type == input.data_type
         self.shape = input.shape
         self.M = size(input.shape[:-1])
         self.N = input.shape[-1]
+        self.mask_bytes = mask.num_bytes if mask is not None else 0
         self.computational_graph = self.ComputationalGraph(
             self.M, self.N, self.data_type
         )
@@ -141,8 +143,9 @@ class Softmax(Operator):
         in_ws = in_dt.word_size
         vec_ws = vec_dt.word_size
 
-        # Online softmax FLOPs using hardware vfexp2 (flops_per_exp configured on VectorUnit)
-        total_flops = M * N * (vu.flops_per_exp * 3 + 7)
+        # Online softmax FLOPs using hardware vfexp2 (+1 FLOP/elem if causal mask is added)
+        mask_flops = 1 if self.mask_bytes > 0 else 0
+        total_flops = M * N * (vu.flops_per_exp * 3 + 7 + mask_flops)
         base_compute_cycles = ceil(total_flops / cm.total_vector_flops_per_cycle)
 
         # Include BF16 <-> FP32 conversion on Vfcvt when input dtype differs from VPU compute dtype
@@ -152,7 +155,7 @@ class Softmax(Operator):
             cast_cycles = 0
         compute_cycles = base_compute_cycles + cast_cycles
 
-        # VPU <-> L1D (64KB, VLSU 32 B/cyc)
+        # VPU <-> L1D (VLSU 32 B/cyc)
         l1d_size = vu.l1d_size if vu.l1d_size is not None else cm.core.SRAM_size
         vlsu_bw = (
             vu.l1d_bandwidth_per_cycle
@@ -161,10 +164,10 @@ class Softmax(Operator):
         )
         row_bytes = N * vec_ws
         passes_l1d = 2 if row_bytes <= l1d_size else 3
-        l1d_bytes = M * N * in_ws * passes_l1d
+        l1d_bytes = M * N * in_ws * passes_l1d + self.mask_bytes
         l1d_io_cycles = ceil(l1d_bytes / min(vlsu_bw, cm.l1d_to_l2_bandwidth_per_cycle))
 
-        read_bytes = M * N * in_ws
+        read_bytes = M * N * in_ws + self.mask_bytes
         write_bytes = M * N * in_ws
         dram_bw_per_cycle = pcb_module.io_module.bandwidth / cm.clock_freq
         l3_to_l2_cycles, dram_to_l3_cycles, l3_bytes, dram_bytes = (

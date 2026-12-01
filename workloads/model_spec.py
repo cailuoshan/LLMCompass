@@ -69,7 +69,7 @@ class ModelSpec:
 
     def weight_bytes(self) -> int:
         """Total model parameter bytes (deduplicating embedding/LM head when tied)."""
-        ws = data_type_dict[self.dtype].word_size
+        dt = data_type_dict[self.dtype]
         d = self.hidden_size
         f = self.intermediate_size
         q_dim = self.q_proj_dim
@@ -95,12 +95,14 @@ class ModelSpec:
             + lm_head_params
             + final_norm_params
         )
-        return total_params * ws
+        return dt.num_bytes(total_params)
 
     def kv_bytes_per_token(self, kv_dtype: str = "bf16") -> int:
         """Logical persistent KV cache bytes per token across all layers (uses Hkv)."""
-        kv_ws = data_type_dict[kv_dtype].word_size
-        return self.num_hidden_layers * 2 * self.num_key_value_heads * self.head_dim * kv_ws
+        kv_dt = data_type_dict[kv_dtype]
+        return kv_dt.num_bytes(
+            self.num_hidden_layers * 2 * self.num_key_value_heads * self.head_dim
+        )
 
 
 @dataclass
@@ -116,6 +118,13 @@ class RunSpec:
     residency: str = "cold_dram"
     writeback_to_dram: Optional[bool] = None
     enable_bf16_cast: Optional[bool] = None
+    act_dtype: Optional[str] = None
+    attn_compute_dtype: Optional[str] = None
+    kv_len: Optional[int] = None
+    split_norm_scale: bool = False
+    num_layers_override: Optional[int] = None
+    block_only: bool = False
+    schedule_mode: str = "serial"  # "serial" or "async_dag"
 
     def __post_init__(self):
         if self.mode not in ("prefill", "decode"):
@@ -130,6 +139,23 @@ class RunSpec:
             raise ValueError(f"output_logits_rows must be > 0, got {self.output_logits_rows}")
         if self.kv_dtype not in data_type_dict:
             raise ValueError(f"Unsupported kv_dtype '{self.kv_dtype}'")
+        if self.act_dtype is not None and self.act_dtype not in data_type_dict:
+            raise ValueError(f"Unsupported act_dtype '{self.act_dtype}'")
+        if (
+            self.attn_compute_dtype is not None
+            and self.attn_compute_dtype not in data_type_dict
+        ):
+            raise ValueError(f"Unsupported attn_compute_dtype '{self.attn_compute_dtype}'")
+        if self.kv_len is not None and self.kv_len <= 0:
+            raise ValueError(f"kv_len must be > 0, got {self.kv_len}")
+        if self.num_layers_override is not None and self.num_layers_override <= 0:
+            raise ValueError(
+                f"num_layers_override must be > 0, got {self.num_layers_override}"
+            )
+        if self.schedule_mode not in ("serial", "async_dag"):
+            raise ValueError(
+                f"Unsupported schedule_mode '{self.schedule_mode}', expected 'serial' or 'async_dag'"
+            )
 
 
 def _normalize_dtype(raw_dtype: Optional[str], fallback: str = "bf16") -> str:

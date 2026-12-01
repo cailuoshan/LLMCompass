@@ -55,6 +55,7 @@ def template_to_system(arch_specs):
         l1d_bandwidth_per_cycle=vector_unit_specs.get(
             "l1d_bandwidth_per_cycle_byte", None
         ),
+        int8_mac_per_cycle=vector_unit_specs.get("int8_mac_per_cycle", None),
     )
     # systolic array / matrix engine
     systolic_array_specs = core_specs["systolic_array"]
@@ -73,6 +74,7 @@ def template_to_system(arch_specs):
         pe_pipe_depth=systolic_array_specs.get("pe_pipe_depth", 0),
         input_data_type=in_dtype_name,
         output_data_type=out_dtype_name,
+        supported_data_types=systolic_array_specs.get("supported_data_types", None),
     )
     # matrix register file (optional, for CUTE-style partitioned scratchpad)
     matrix_reg = None

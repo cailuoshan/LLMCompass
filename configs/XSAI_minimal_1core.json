@@ -1,0 +1,89 @@
+{
+    "name": "XSAI_MinimalMatrixConfig_1Core",
+    "device_count": 1,
+    "interconnect": {
+        "link": {
+            "name": "XSNoC",
+            "bandwidth_per_direction_byte": 64e9,
+            "bandwidth_both_directions_byte": 128e9,
+            "latency_second": 12e-9,
+            "flit_size_byte": 32,
+            "header_size_byte": 16,
+            "max_payload_size_byte": 64
+        },
+        "link_count_per_device": 1,
+        "topology": "FC"
+    },
+    "device": {
+        "frequency_Hz": 2e9,
+        "overhead_preset": "XSAI",
+        "compute_chiplet_count": 1,
+        "compute_chiplet": {
+            "physical_core_count": 1,
+            "core_count": 1,
+            "process_node": "7nm",
+            "core": {
+                "sublane_count": 1,
+                "systolic_array": {
+                    "arch_type": "cute_outer_product",
+                    "array_width": 4,
+                    "array_height": 4,
+                    "reduce_width_byte": 32,
+                    "pe_pipe_depth": 6,
+                    "data_type": "int8",
+                    "output_data_type": "int32",
+                    "mac_per_cycle": 32,
+                    "supported_data_types": {
+                        "int8": "int32",
+                        "bf16": "fp32"
+                    }
+                },
+                "matrix_reg": {
+                    "tensor_mn": 64,
+                    "tensor_k_byte": 64,
+                    "ab_reg_count": 4,
+                    "c_reg_count": 4,
+                    "require_full_n_tile": true
+                },
+                "vector_unit": {
+                    "vector_width": 4,
+                    "flop_per_cycle": 4,
+                    "flops_per_exp": 4,
+                    "cvt_elems_per_cycle": 4,
+                    "int8_mac_per_cycle": 32,
+                    "data_type": "fp32",
+                    "l1d_KB": 32,
+                    "l1d_bandwidth_per_cycle_byte": 32
+                },
+                "SRAM_KB": 80
+            }
+        },
+        "memory_protocol": "DDR4",
+        "_memory_protocol_list": [
+            "HBM2e",
+            "DDR4",
+            "DDR5",
+            "PCIe4",
+            "PCIe5"
+        ],
+        "io": {
+            "process_node": "7nm",
+            "global_buffer_MB": 2,
+            "physical_global_buffer_MB": 2,
+            "global_buffer_bandwidth_per_cycle_byte": 256,
+            "l2_loader_channel_mode": "legacy",
+            "l2_per_loader_bandwidth_per_cycle_byte": 64,
+            "l1d_to_l2_bandwidth_per_cycle_byte": 64,
+            "l3_cache_MB": 4,
+            "l3_bandwidth_per_cycle_byte": 32,
+            "axi4_bus_width_byte": 32,
+            "memory_channel_physical_count": 2,
+            "memory_channel_active_count": 2,
+            "pin_count_per_channel": 64,
+            "bandwidth_per_pin_bit": 3.2e9
+        },
+        "memory": {
+            "total_capacity_GB": 32
+        }
+    }
+}

@@ -2,7 +2,7 @@ from utils import size
 from typing import List, Tuple
 from hardware_model.device import Device
 from software_model.operators import Operator
-from software_model.utils import Tensor, DataType
+from software_model.utils import Tensor, DataType, calc_xsai_offchip_io_cycles
 from math import ceil, log2, floor
 import torch
 import time
@@ -15,19 +15,33 @@ import copy
 
 
 class BatchedMatmul(Operator):
-    def __init__(self, data_type: DataType, output_data_type: DataType = None):
+    def __init__(
+        self,
+        data_type: DataType,
+        output_data_type: DataType = None,
+        input1_data_type: DataType = None,
+        input2_data_type: DataType = None,
+        src0_unique_batches: int = None,
+    ):
         super().__init__(0, 0, 0, 0, data_type)
         self.output_data_type = (
             output_data_type if output_data_type is not None else data_type
         )
+        self.input1_data_type = (
+            input1_data_type if input1_data_type is not None else data_type
+        )
+        self.input2_data_type = (
+            input2_data_type if input2_data_type is not None else data_type
+        )
+        self.src0_unique_batches = src0_unique_batches
         self.input1_shape = None
         self.input2_shape = None
         self.output_shape = None
 
     def __call__(self, input1: Tensor, input2: Tensor) -> Tensor:
         # [b, M, K] * [b, K, N] = [b, M, N]
-        assert self.data_type == input1.data_type
-        assert self.data_type == input2.data_type
+        assert self.input1_data_type == input1.data_type
+        assert self.input2_data_type == input2.data_type
         self.input1_shape = input1.shape
         self.input2_shape = input2.shape
         assert size(self.input1_shape[:-2]) == size(self.input2_shape[:-2])
@@ -41,10 +55,15 @@ class BatchedMatmul(Operator):
         return output
 
     def roofline_model(self, pcb_module: Device):
-        matmul = Matmul(self.data_type, self.output_data_type)
+        matmul = Matmul(
+            self.data_type,
+            self.output_data_type,
+            input1_data_type=self.input1_data_type,
+            input2_data_type=self.input2_data_type,
+        )
         _ = matmul(
-            Tensor([self.M, self.K], self.data_type),
-            Tensor([self.K, self.N], self.data_type),
+            Tensor([self.M, self.K], self.input1_data_type),
+            Tensor([self.K, self.N], self.input2_data_type),
         )
         matmul_latency = matmul.roofline_model(pcb_module)
         self.roofline_latency = matmul_latency * self.bs
@@ -57,10 +76,15 @@ class BatchedMatmul(Operator):
         residency: str = "cold_dram",
         writeback_to_dram: bool = None,
     ):
-        matmul1 = Matmul(self.data_type, self.output_data_type)
+        matmul1 = Matmul(
+            self.data_type,
+            self.output_data_type,
+            input1_data_type=self.input1_data_type,
+            input2_data_type=self.input2_data_type,
+        )
         _ = matmul1(
-            Tensor([self.M, self.K], self.data_type),
-            Tensor([self.K, self.N], self.data_type),
+            Tensor([self.M, self.K], self.input1_data_type),
+            Tensor([self.K, self.N], self.input2_data_type),
         )
         matmul_latency1 = (
             matmul1.compile_and_simulate(
@@ -76,22 +100,86 @@ class BatchedMatmul(Operator):
             self.latency = matmul_latency1
             if getattr(matmul1, "breakdown", None) is not None:
                 bd = matmul1.breakdown
+                cm = pcb_module.compute_module
+                total_cycles = bd["total_cycles"] * self.bs
+                l3_to_l2_cycles = bd["l3_to_l2_cycles"] * self.bs
+                dram_to_l3_cycles = bd["dram_to_l3_cycles"] * self.bs
+                l3_moved_bytes = bd["l3_moved_bytes"] * self.bs
+                dram_moved_bytes = bd["dram_moved_bytes"] * self.bs
+
+                # GQA: when src0 has fewer unique KV heads than total query heads,
+                # adjust off-chip (L3/DRAM) read bytes for shared KV heads.
+                if (
+                    self.src0_unique_batches is not None
+                    and self.src0_unique_batches < self.bs
+                ):
+                    saved_heads = self.bs - self.src0_unique_batches
+                    saved_src0_bytes = saved_heads * self.input1_data_type.num_bytes(
+                        self.M * self.K
+                    )
+                    dram_bw = pcb_module.io_module.bandwidth / cm.clock_freq
+                    l3_bw = (
+                        cm.l3_bandwidth_per_cycle
+                        if cm.l3_bandwidth_per_cycle is not None
+                        else dram_bw
+                    )
+                    if dram_moved_bytes >= saved_src0_bytes:
+                        dram_moved_bytes -= saved_src0_bytes
+                        dram_to_l3_cycles = (
+                            ceil(dram_moved_bytes / dram_bw) if dram_moved_bytes > 0 else 0
+                        )
+                    if l3_moved_bytes >= saved_src0_bytes:
+                        l3_moved_bytes -= saved_src0_bytes
+                        l3_to_l2_cycles = (
+                            ceil(l3_moved_bytes / l3_bw) if l3_moved_bytes > 0 else 0
+                        )
+                    # Re-evaluate total cycles with adjusted DRAM bound
+                    onchip_cycles = bd["onchip_cycles"] * self.bs
+                    total_cycles = max(onchip_cycles, dram_to_l3_cycles)
+                    self.latency = total_cycles / cm.clock_freq
+
                 self.breakdown = {
                     "op_type": "BatchedMatmul",
                     "shape": (self.bs, self.M, self.N, self.K),
-                    "total_cycles": bd["total_cycles"] * self.bs,
-                    "latency_s": bd["latency_s"] * self.bs,
+                    "total_cycles": total_cycles,
+                    "matrix_ideal_cycles": total_cycles,
+                    "latency_s": total_cycles / cm.clock_freq,
                     "matrix_compute_cycles": bd["matrix_compute_cycles"] * self.bs,
                     "physical_issue_groups": bd["physical_issue_groups"] * self.bs,
                     "l2_to_mreg_cycles": bd["l2_to_mreg_cycles"] * self.bs,
-                    "l3_to_l2_cycles": bd["l3_to_l2_cycles"] * self.bs,
-                    "dram_to_l3_cycles": bd["dram_to_l3_cycles"] * self.bs,
+                    "l3_to_l2_cycles": l3_to_l2_cycles,
+                    "dram_to_l3_cycles": dram_to_l3_cycles,
                     "l2_moved_bytes": bd["l2_moved_bytes"] * self.bs,
-                    "l3_moved_bytes": bd["l3_moved_bytes"] * self.bs,
-                    "dram_moved_bytes": bd["dram_moved_bytes"] * self.bs,
+                    "l3_moved_bytes": l3_moved_bytes,
+                    "dram_moved_bytes": dram_moved_bytes,
                     "residency": bd["residency"],
+                    "compute_dtype": bd.get("compute_dtype", self.data_type.name),
                     "store_dtype": bd["store_dtype"],
+                    "exec_unit": bd.get("exec_unit", "CUTE"),
                 }
+                # Interface conversion cycles for BatchedMatmul (respecting GQA unique src0 heads)
+                unique_b0 = (
+                    self.src0_unique_batches
+                    if self.src0_unique_batches is not None
+                    else self.bs
+                )
+                pre_cvt, post_cvt, cvt_bytes = Matmul._calc_xsai_io_convert_cycles(
+                    in1_elems=unique_b0 * self.M * self.K,
+                    in2_elems=self.bs * self.K * self.N,
+                    out_elems=self.bs * self.M * self.N,
+                    in1_dt=self.input1_data_type,
+                    in2_dt=self.input2_data_type,
+                    out_dt=self.output_data_type,
+                    compute_in_dtype=bd.get("compute_dtype", self.data_type.name),
+                    acc_dtype=bd.get("acc_dtype", "fp32"),
+                    pcb_module=pcb_module,
+                )
+                cvt_total = pre_cvt + post_cvt
+                self.breakdown["pre_convert_cycles"] = pre_cvt
+                self.breakdown["post_convert_cycles"] = post_cvt
+                self.breakdown["convert_moved_bytes"] = cvt_bytes
+                self.breakdown["node_ideal_cycles_serial"] = total_cycles + cvt_total
+                self.breakdown["node_ideal_cycles_pipelined"] = max(total_cycles, cvt_total)
             return self.latency
 
         matmul2 = Matmul(self.data_type, self.output_data_type)
@@ -154,11 +242,25 @@ class BatchedMatmul(Operator):
 
 
 class Matmul(Operator):
-    def __init__(self, data_type: DataType, output_data_type: DataType = None):
+    def __init__(
+        self,
+        data_type: DataType,
+        output_data_type: DataType = None,
+        input1_data_type: DataType = None,
+        input2_data_type: DataType = None,
+        allow_rvv_fallback: bool = False,
+    ):
         super().__init__(0, 0, 0, 0, data_type)
         self.output_data_type = (
             output_data_type if output_data_type is not None else data_type
         )
+        self.input1_data_type = (
+            input1_data_type if input1_data_type is not None else data_type
+        )
+        self.input2_data_type = (
+            input2_data_type if input2_data_type is not None else data_type
+        )
+        self.allow_rvv_fallback = allow_rvv_fallback
         self.input1_shape = None
         self.input2_shape = None
         self.output_shape = None
@@ -167,8 +269,8 @@ class Matmul(Operator):
 
     def __call__(self, input1: Tensor, input2: Tensor) -> Tensor:
         # [bs, M, K] * [K, N] = [bs, M, N]
-        assert self.data_type == input1.data_type
-        assert self.data_type == input2.data_type
+        assert self.input1_data_type == input1.data_type
+        assert self.input2_data_type == input2.data_type
         self.input1_shape = input1.shape
         self.input2_shape = input2.shape
         self.M = size(self.input1_shape[:-1])
@@ -190,8 +292,9 @@ class Matmul(Operator):
 
     def roofline_model(self, pcb_module: Device):
         io_bytes = (
-            (self.M * self.K + self.K * self.N) * self.data_type.word_size
-            + self.M * self.N * self.output_data_type.word_size
+            self.input1_data_type.num_bytes(self.M * self.K)
+            + self.input2_data_type.num_bytes(self.K * self.N)
+            + self.output_data_type.num_bytes(self.M * self.N)
         )
         self.roofline_latency = max(
             self.flop_count / pcb_module.compute_module.total_systolic_array_flops,
@@ -822,26 +925,30 @@ class Matmul(Operator):
         has_prev_k: bool,
         is_final_k: bool,
         pcb_module: Device,
+        in_ws: int = None,
+        acc_ws: int = None,
+        reduce_width_byte: int = None,
     ):
         """Simulate a single Private L2 tile executing on CUTE MatrixTE + MatrixReg.
 
         - ABMatrixReg double-buffering requires ab_reg_count >= 4 (2 active + 2 prefetch).
         - CMatrixReg writeback overlap across (m, n) tiles requires c_reg_count >= 2.
-        - Accumulator C uses acc_ws (4B FP32) inside MatrixReg and for intermediate K-reduction;
+        - Accumulator C uses acc_ws (4B FP32/INT32) inside MatrixReg and for intermediate K-reduction;
           final output writeback uses store_ws (self.output_data_type.word_size).
         """
         cm = pcb_module.compute_module
         sa = cm.core.systolic_array
         mreg = cm.core.matrix_reg
-        in_ws = sa.input_word_size
-        acc_ws = sa.output_word_size
+        in_ws = sa.input_word_size if in_ws is None else in_ws
+        acc_ws = sa.output_word_size if acc_ws is None else acc_ws
         store_ws = self.output_data_type.word_size
         c_write_ws = store_ws if is_final_k else acc_ws
-        reduce_width_byte = (
-            sa.reduce_width_byte
-            if sa.reduce_width_byte is not None
-            else sa.mac_per_cycle * in_ws
-        )
+        if reduce_width_byte is None:
+            reduce_width_byte = (
+                sa.reduce_width_byte
+                if sa.reduce_width_byte is not None
+                else sa.mac_per_cycle * in_ws
+            )
         tensor_mn = mreg.tensor_mn if mreg is not None else 128
         require_full_n = mreg.require_full_n_tile if mreg is not None else True
         can_ab_db = (mreg.ab_reg_count >= 4) if mreg is not None else True
@@ -939,6 +1046,148 @@ class Matmul(Operator):
             total_l2_moved_bytes,
         )
 
+    @staticmethod
+    def _calc_xsai_io_convert_cycles(
+        in1_elems: int,
+        in2_elems: int,
+        out_elems: int,
+        in1_dt: DataType,
+        in2_dt: DataType,
+        out_dt: DataType,
+        compute_in_dtype: str,
+        acc_dtype: str,
+        pcb_module: Device,
+    ):
+        """Calculate ideal VPU compute + on-chip (L1D/L2) transfer cycles for unavoidable
+        GGML-node input quantization/conversion and output dequantization/scale.
+
+        Returns (pre_convert_cycles, post_convert_cycles, convert_moved_bytes).
+        """
+        cm = pcb_module.compute_module
+        vu = cm.core.vector_unit
+        vlsu_bw = (
+            vu.l1d_bandwidth_per_cycle
+            if vu.l1d_bandwidth_per_cycle is not None
+            else cm.l2_bandwidth_per_cycle
+        )
+        eff_bw = min(vlsu_bw, cm.l1d_to_l2_bandwidth_per_cycle)
+        cvt_rate = vu.cvt_elems_per_cycle * cm.core_count
+        vec_flops = cm.total_vector_flops_per_cycle
+
+        def _input_convert(elems: int, src_dt: DataType):
+            src = src_dt.name
+            # Already in compute dtype (or q8_0 weights already quantized as int8 blocks)
+            if src == compute_in_dtype or (src == "q8_0" and compute_in_dtype == "int8"):
+                return 0, 0
+            dst_ws = 1 if compute_in_dtype == "int8" else 2
+            moved_bytes = src_dt.num_bytes(elems) + elems * dst_ws
+            io_cyc = ceil(moved_bytes / eff_bw)
+            if src == "fp32" and compute_in_dtype == "int8":
+                # Dynamic per-block absmax scan (~2 FLOPs) + scale mul (1 FLOP) + fp32->int8 cvt
+                comp_cyc = ceil(3 * elems / vec_flops) + ceil(elems / cvt_rate)
+            elif src == "fp16" and compute_in_dtype == "bf16":
+                # fp16 -> fp32 -> bf16 via two vfcvt passes
+                comp_cyc = 2 * ceil(elems / cvt_rate)
+            else:
+                # Single-pass cast (e.g. fp32 -> bf16)
+                comp_cyc = ceil(elems / cvt_rate)
+            return max(comp_cyc, io_cyc), moved_bytes
+
+        c1, b1 = _input_convert(in1_elems, in1_dt)
+        c2, b2 = _input_convert(in2_elems, in2_dt)
+        pre_cycles = c1 + c2
+        moved_total = b1 + b2
+
+        # Output dequantization / conversion when accumulator dtype != node output dtype
+        if acc_dtype == "int32" and out_dt.name == "fp32":
+            # int32 -> fp32 vfcvt + multiply weight/activation scale (~2 FLOPs/elem)
+            comp_out = ceil(out_elems / cvt_rate) + ceil(2 * out_elems / vec_flops)
+            b_out = out_elems * 4 + out_dt.num_bytes(out_elems)
+            post_cycles = max(comp_out, ceil(b_out / eff_bw))
+            moved_total += b_out
+        elif acc_dtype != out_dt.name:
+            comp_out = ceil(out_elems / cvt_rate)
+            acc_ws = 4 if acc_dtype in ("fp32", "int32") else 2
+            b_out = out_elems * acc_ws + out_dt.num_bytes(out_elems)
+            post_cycles = max(comp_out, ceil(b_out / eff_bw))
+            moved_total += b_out
+        else:
+            post_cycles = 0
+
+        return pre_cycles, post_cycles, moved_total
+
+    def _simulate_xsai_rvv_matmul(
+        self,
+        pcb_module: Device,
+        compute_in_dtype: str,
+        residency: str,
+        writeback_to_dram: bool,
+    ):
+        """Architectural upper-bound fallback on XSAI RVV VectorUnit when M < tensor_mn or N < tensor_mn."""
+        M = self.computational_graph.M
+        N = self.computational_graph.N
+        K = self.computational_graph.K
+        cm = pcb_module.compute_module
+        vu = cm.core.vector_unit
+
+        if compute_in_dtype == "int8":
+            compute_cycles = ceil(M * N * K / vu.int8_mac_per_cycle)
+        else:
+            compute_cycles = ceil(2 * M * N * K / vu.total_vector_flops_per_cycle)
+
+        read_bytes = self.input1_data_type.num_bytes(M * K) + self.input2_data_type.num_bytes(K * N)
+        write_bytes = self.output_data_type.num_bytes(M * N)
+        total_bytes = read_bytes + write_bytes
+
+        l1d_bw = vu.l1d_bandwidth_per_cycle if vu.l1d_bandwidth_per_cycle is not None else 32
+        l2_bw = cm.l1d_to_l2_bandwidth_per_cycle
+        dram_bw = pcb_module.io_module.bandwidth / cm.clock_freq
+
+        l1d_cycles = ceil(total_bytes / l1d_bw)
+        l2_cycles = ceil(total_bytes / l2_bw) if (vu.l1d_size is None or total_bytes > vu.l1d_size) else 0
+        l3_cycles, dram_cycles, l3_bytes, dram_bytes = calc_xsai_offchip_io_cycles(
+            read_bytes,
+            write_bytes,
+            cm,
+            dram_bw,
+            residency=residency,
+            writeback_to_dram=writeback_to_dram,
+        )
+        onchip_cycles = max(compute_cycles, l1d_cycles, l2_cycles, l3_cycles)
+        total_cycles = max(onchip_cycles, dram_cycles)
+
+        self.best_mapping = None
+        self.best_cycle_count = total_cycles
+        self.best_latency = total_cycles / cm.clock_freq
+        self.latency = self.best_latency
+        self.breakdown = {
+            "op_type": "Matmul",
+            "shape": (M, N, K),
+            "total_cycles": total_cycles,
+            "matrix_ideal_cycles": total_cycles,
+            "onchip_cycles": onchip_cycles,
+            "latency_s": self.best_latency,
+            "matrix_compute_cycles": compute_cycles,
+            "physical_issue_groups": 0,
+            "l2_to_mreg_cycles": l2_cycles,
+            "l3_to_l2_cycles": l3_cycles,
+            "dram_to_l3_cycles": dram_cycles,
+            "l2_moved_bytes": total_bytes if l2_cycles > 0 else 0,
+            "l3_moved_bytes": l3_bytes,
+            "dram_moved_bytes": dram_bytes,
+            "residency": residency,
+            "compute_dtype": compute_in_dtype,
+            "acc_dtype": "int32" if compute_in_dtype == "int8" else "fp32",
+            "store_dtype": self.output_data_type.name,
+            "exec_unit": f"RVV_{compute_in_dtype.upper()}",
+            "pre_convert_cycles": 0,
+            "post_convert_cycles": 0,
+            "convert_moved_bytes": 0,
+            "node_ideal_cycles_serial": total_cycles,
+            "node_ideal_cycles_pipelined": total_cycles,
+        }
+        return self.latency
+
     def _compile_and_simulate_xsai(
         self,
         pcb_module: Device,
@@ -954,12 +1203,15 @@ class Matmul(Operator):
         sa = cm.core.systolic_array
         mreg = cm.core.matrix_reg
 
-        # Strict input dtype check: prevent silently timing unsupported precisions (e.g. fp16 on bf16-only CUTE)
-        if sa.input_data_type is not None and self.data_type.name != sa.input_data_type:
-            raise ValueError(
-                f"XSAI MatrixTE expects input data_type='{sa.input_data_type}', "
-                f"got '{self.data_type.name}'"
-            )
+        # Dynamic multi-precision check and resolution via SystolicArray.resolve_precision
+        compute_in_dtype, acc_dtype, in_ws, acc_ws, mac_per_cyc = sa.resolve_precision(
+            self.data_type.name
+        )
+        reduce_width_byte = (
+            sa.reduce_width_byte
+            if sa.reduce_width_byte is not None
+            else mac_per_cyc * in_ws
+        )
         if residency not in ("cold_dram", "l3_warm", "l2_warm"):
             raise ValueError(
                 f"Unsupported residency '{residency}', expected 'cold_dram', 'l3_warm', or 'l2_warm'"
@@ -967,11 +1219,22 @@ class Matmul(Operator):
         if writeback_to_dram is None:
             writeback_to_dram = residency == "cold_dram"
 
-        in_ws = sa.input_word_size
-        acc_ws = sa.output_word_size
+        # llama.cpp ame.h:300-308 dispatch rule: fallback to RVV when M < tensor_mn or N < tensor_mn
+        if (
+            self.allow_rvv_fallback
+            and mreg is not None
+            and (M < mreg.tensor_mn or N < mreg.tensor_mn)
+        ):
+            return self._simulate_xsai_rvv_matmul(
+                pcb_module,
+                compute_in_dtype=compute_in_dtype,
+                residency=residency,
+                writeback_to_dram=writeback_to_dram,
+            )
+
         store_ws = self.output_data_type.word_size
 
-        # L1 (MatrixReg) hardware limits: ABMatrixReg (128 x 64B), CMatrixReg (128 x 128 x 4B)
+        # L1 (MatrixReg) hardware limits: ABMatrixReg (tensor_mn x tensor_k_byte), CMatrixReg (tensor_mn x tensor_mn x acc_ws)
         max_l1_m = mreg.tensor_mn if mreg is not None else 128
         max_l1_n = mreg.tensor_mn if mreg is not None else 128
         max_l1_k = (mreg.tensor_k_byte // in_ws) if mreg is not None else 32
@@ -990,18 +1253,20 @@ class Matmul(Operator):
 
         # Search L2 tile dimensions fitting in Private L2 (2 MB) with mixed precision
         l2_candidates_m = sorted(
-            {min(M, v) for v in [l1_tile_M, 128, 256, 384, 512, M] if v >= l1_tile_M or v == M}
+            {min(M, v) for v in [l1_tile_M, 64, 128, 256, 384, 512, M] if v >= l1_tile_M or v == M}
         )
         l2_candidates_n = sorted(
-            {min(N, v) for v in [l1_tile_N, 128, 256, 384, 512, N] if v >= l1_tile_N or v == N}
+            {min(N, v) for v in [l1_tile_N, 64, 128, 256, 384, 512, N] if v >= l1_tile_N or v == N}
         )
         l2_candidates_k = sorted(
             {min(K, v) for v in [l1_tile_K, 64, 128, 256, 512, 1024, K] if v >= l1_tile_K or v == K}
         )
 
-        total_a_bytes = M * K * in_ws
-        total_b_bytes = K * N * in_ws
-        total_c_store_bytes = M * N * store_ws
+        a_dt = self.input1_data_type
+        b_dt = self.input2_data_type
+
+        total_a_bytes = a_dt.num_bytes(M * K)
+        total_b_bytes = b_dt.num_bytes(K * N)
         total_ws_bytes = total_a_bytes + total_b_bytes + M * N * acc_ws
 
         best_total_cycles = 2**63 - 1
@@ -1011,7 +1276,11 @@ class Matmul(Operator):
         for l2_M in l2_candidates_m:
             for l2_N in l2_candidates_n:
                 for l2_K in l2_candidates_k:
-                    l2_ws = l2_M * l2_K * in_ws + l2_K * l2_N * in_ws + l2_M * l2_N * acc_ws
+                    l2_ws = (
+                        a_dt.num_bytes(l2_M * l2_K)
+                        + b_dt.num_bytes(l2_K * l2_N)
+                        + l2_M * l2_N * acc_ws
+                    )
                     if l2_ws > cm.l2_size:
                         continue
                     is_l2_db = l2_ws <= (cm.l2_size // 2)
@@ -1031,8 +1300,8 @@ class Matmul(Operator):
                                 if (cand_m, cand_n, cand_k) == (l3_M, l3_N, l3_K):
                                     continue
                                 cand_ws = (
-                                    cand_m * cand_k * in_ws
-                                    + cand_k * cand_n * in_ws
+                                    a_dt.num_bytes(cand_m * cand_k)
+                                    + b_dt.num_bytes(cand_k * cand_n)
                                     + cand_m * cand_n * acc_ws
                                 )
                                 if cand_ws <= l3_size:
@@ -1080,9 +1349,9 @@ class Matmul(Operator):
                                         sum_dram_bytes += m_l3_cur * n_l3_cur * store_ws
                                 else:
                                     if not (l3_mi == prev_l3_m and l3_ki == prev_l3_k):
-                                        sum_dram_bytes += m_l3_cur * k_l3_cur * in_ws
+                                        sum_dram_bytes += a_dt.num_bytes(m_l3_cur * k_l3_cur)
                                     if not (l3_ni == prev_l3_n and l3_ki == prev_l3_k):
-                                        sum_dram_bytes += k_l3_cur * n_l3_cur * in_ws
+                                        sum_dram_bytes += b_dt.num_bytes(k_l3_cur * n_l3_cur)
                                     if l3_ki > 0 and not (l3_mi == prev_l3_m and l3_ni == prev_l3_n):
                                         sum_dram_bytes += m_l3_cur * n_l3_cur * acc_ws
                                     if l3_ki == num_l3_k - 1:
@@ -1121,6 +1390,9 @@ class Matmul(Operator):
                                                     has_prev_k,
                                                     is_final_k,
                                                     pcb_module,
+                                                    in_ws=in_ws,
+                                                    acc_ws=acc_ws,
+                                                    reduce_width_byte=reduce_width_byte,
                                                 )
                                             (
                                                 cur_exec,
@@ -1145,9 +1417,9 @@ class Matmul(Operator):
                                             else:
                                                 read_bytes = 0
                                                 if not (mi == prev_m and ki == prev_k):
-                                                    read_bytes += m_cur * k_cur * in_ws
+                                                    read_bytes += a_dt.num_bytes(m_cur * k_cur)
                                                 if not (ni == prev_n and ki == prev_k):
-                                                    read_bytes += k_cur * n_cur * in_ws
+                                                    read_bytes += b_dt.num_bytes(k_cur * n_cur)
                                                 if has_prev_k and not (mi == prev_m and ni == prev_n):
                                                     read_bytes += m_cur * n_cur * acc_ws
                                                 write_bytes = (
@@ -1203,6 +1475,8 @@ class Matmul(Operator):
                             "op_type": "Matmul",
                             "shape": (M, N, K),
                             "total_cycles": total_cycles,
+                            "matrix_ideal_cycles": total_cycles,
+                            "onchip_cycles": total_onchip_cycles,
                             "latency_s": total_cycles / cm.clock_freq,
                             "matrix_compute_cycles": sum_compute_cycles,
                             "physical_issue_groups": sum_issue_groups,
@@ -1213,13 +1487,34 @@ class Matmul(Operator):
                             "l3_moved_bytes": sum_l3_moved_bytes,
                             "dram_moved_bytes": sum_dram_bytes,
                             "residency": residency,
+                            "compute_dtype": compute_in_dtype,
+                            "acc_dtype": acc_dtype,
                             "store_dtype": self.output_data_type.name,
+                            "exec_unit": f"CUTE_{compute_in_dtype.upper()}",
                         }
 
         if best_breakdown is None:
             raise RuntimeError(
                 f"XSAI Matmul could not find valid L2 tile for shape ({M}, {N}, {K})"
             )
+
+        pre_cvt, post_cvt, cvt_bytes = self._calc_xsai_io_convert_cycles(
+            in1_elems=M * K,
+            in2_elems=K * N,
+            out_elems=M * N,
+            in1_dt=self.input1_data_type,
+            in2_dt=self.input2_data_type,
+            out_dt=self.output_data_type,
+            compute_in_dtype=compute_in_dtype,
+            acc_dtype=acc_dtype,
+            pcb_module=pcb_module,
+        )
+        cvt_total = pre_cvt + post_cvt
+        best_breakdown["pre_convert_cycles"] = pre_cvt
+        best_breakdown["post_convert_cycles"] = post_cvt
+        best_breakdown["convert_moved_bytes"] = cvt_bytes
+        best_breakdown["node_ideal_cycles_serial"] = best_total_cycles + cvt_total
+        best_breakdown["node_ideal_cycles_pipelined"] = max(best_total_cycles, cvt_total)
 
         self.best_mapping = best_mapping
         self.best_cycle_count = best_total_cycles

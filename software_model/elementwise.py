@@ -178,8 +178,17 @@ class ResidualAdd(Operator):
 class EmbeddingLookup(Operator):
     """Token embedding gather (GET_ROWS): reads T selected rows of [vocab, hidden_size]."""
 
-    def __init__(self, data_type: DataType, vocab_size: int, hidden_size: int):
+    def __init__(
+        self,
+        data_type: DataType,
+        vocab_size: int,
+        hidden_size: int,
+        output_data_type: DataType = None,
+    ):
         super().__init__(0, 0, 0, 0, data_type)
+        self.output_data_type = (
+            output_data_type if output_data_type is not None else data_type
+        )
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
         self.num_tokens = 0
@@ -190,7 +199,7 @@ class EmbeddingLookup(Operator):
         assert num_tokens > 0
         self.num_tokens = num_tokens
         self.shape = [num_tokens, self.hidden_size]
-        return Tensor(self.shape, self.data_type)
+        return Tensor(self.shape, self.output_data_type)
 
     def compile_and_simulate(
         self,
@@ -201,10 +210,16 @@ class EmbeddingLookup(Operator):
     ):
         cm = pcb_module.compute_module
         vu = cm.core.vector_unit
-        ws = self.data_type.word_size
+        num_elems = self.num_tokens * self.hidden_size
 
-        read_bytes = self.num_tokens * self.hidden_size * ws
-        write_bytes = self.num_tokens * self.hidden_size * ws
+        # Selected rows + i32 token indices
+        read_bytes = self.data_type.num_bytes(num_elems) + self.num_tokens * 4
+        write_bytes = self.output_data_type.num_bytes(num_elems)
+        if self.data_type.name != self.output_data_type.name:
+            cast_cycles = ceil(num_elems / (vu.cvt_elems_per_cycle * cm.core_count))
+        else:
+            cast_cycles = 0
+
         vlsu_bw = (
             vu.l1d_bandwidth_per_cycle
             if vu.l1d_bandwidth_per_cycle is not None
@@ -227,7 +242,9 @@ class EmbeddingLookup(Operator):
             )
         )
 
-        total_cycles = max(l1d_io_cycles, l3_to_l2_cycles, dram_to_l3_cycles)
+        total_cycles = max(
+            cast_cycles, l1d_io_cycles, l3_to_l2_cycles, dram_to_l3_cycles
+        )
         self.best_cycle_count = total_cycles
         self.best_latency = total_cycles / cm.clock_freq
         self.latency = self.best_latency
@@ -236,8 +253,8 @@ class EmbeddingLookup(Operator):
             "shape": tuple(self.shape),
             "total_cycles": total_cycles,
             "latency_s": self.latency,
-            "vector_compute_cycles": 0,
-            "cast_cycles": 0,
+            "vector_compute_cycles": cast_cycles,
+            "cast_cycles": cast_cycles,
             "l1d_io_cycles": l1d_io_cycles,
             "l3_to_l2_cycles": l3_to_l2_cycles,
             "dram_to_l3_cycles": dram_to_l3_cycles,
@@ -310,6 +327,249 @@ class KVCacheUpdate(Operator):
             "latency_s": self.latency,
             "vector_compute_cycles": 0,
             "cast_cycles": 0,
+            "l1d_io_cycles": l1d_io_cycles,
+            "l3_to_l2_cycles": l3_to_l2_cycles,
+            "dram_to_l3_cycles": dram_to_l3_cycles,
+            "l3_moved_bytes": l3_bytes,
+            "dram_moved_bytes": dram_bytes,
+            "residency": residency,
+        }
+        return self.latency
+
+
+class ElementwiseMul(Operator):
+    """Elementwise (broadcast) multiplication (GGML MUL), e.g. RMSNorm scale."""
+
+    def __init__(self, data_type: DataType):
+        super().__init__(0, 0, 0, 0, data_type)
+        self.shape = None
+        self.num_elems = 0
+        self.scale_elems = 0
+        self.breakdown = None
+
+    def __call__(self, x: Tensor, scale: Tensor) -> Tensor:
+        assert self.data_type == x.data_type == scale.data_type
+        self.shape = x.shape
+        self.num_elems = size(x.shape)
+        self.scale_elems = size(scale.shape)
+        return Tensor(x.shape, self.data_type)
+
+    def compile_and_simulate(
+        self,
+        pcb_module: Device,
+        compile_mode: str = "heuristic-XSAI",
+        residency: str = "cold_dram",
+        writeback_to_dram: bool = None,
+    ):
+        cm = pcb_module.compute_module
+        vu = cm.core.vector_unit
+        in_ws = self.data_type.word_size
+
+        base_compute_cycles = ceil(self.num_elems / cm.total_vector_flops_per_cycle)
+        if self.data_type.name != vu.data_type.name:
+            cast_cycles = 2 * ceil(
+                self.num_elems / (vu.cvt_elems_per_cycle * cm.core_count)
+            )
+        else:
+            cast_cycles = 0
+        compute_cycles = base_compute_cycles + cast_cycles
+
+        read_bytes = (self.num_elems + self.scale_elems) * in_ws
+        write_bytes = self.num_elems * in_ws
+        vlsu_bw = (
+            vu.l1d_bandwidth_per_cycle
+            if vu.l1d_bandwidth_per_cycle is not None
+            else cm.l2_bandwidth_per_cycle
+        )
+        l1d_io_cycles = ceil(
+            (read_bytes + write_bytes)
+            / min(vlsu_bw, cm.l1d_to_l2_bandwidth_per_cycle)
+        )
+
+        dram_bw_per_cycle = pcb_module.io_module.bandwidth / cm.clock_freq
+        l3_to_l2_cycles, dram_to_l3_cycles, l3_bytes, dram_bytes = (
+            calc_xsai_offchip_io_cycles(
+                read_bytes,
+                write_bytes,
+                cm,
+                dram_bw_per_cycle,
+                residency=residency,
+                writeback_to_dram=writeback_to_dram,
+            )
+        )
+
+        total_cycles = max(
+            compute_cycles, l1d_io_cycles, l3_to_l2_cycles, dram_to_l3_cycles
+        )
+        self.best_cycle_count = total_cycles
+        self.best_latency = total_cycles / cm.clock_freq
+        self.latency = self.best_latency
+        self.breakdown = {
+            "op_type": "ElementwiseMul",
+            "shape": tuple(self.shape),
+            "total_cycles": total_cycles,
+            "latency_s": self.latency,
+            "vector_compute_cycles": compute_cycles,
+            "cast_cycles": cast_cycles,
+            "l1d_io_cycles": l1d_io_cycles,
+            "l3_to_l2_cycles": l3_to_l2_cycles,
+            "dram_to_l3_cycles": dram_to_l3_cycles,
+            "l3_moved_bytes": l3_bytes,
+            "dram_moved_bytes": dram_bytes,
+            "residency": residency,
+        }
+        return self.latency
+
+
+class ContiguousCopy(Operator):
+    """Contiguous memory copy / layout reorder (GGML CONT), e.g. attention_reorder."""
+
+    def __init__(self, data_type: DataType):
+        super().__init__(0, 0, 0, 0, data_type)
+        self.shape = None
+        self.num_elems = 0
+        self.breakdown = None
+
+    def __call__(self, x: Tensor, output_shape=None) -> Tensor:
+        assert self.data_type == x.data_type
+        self.shape = x.shape if output_shape is None else list(output_shape)
+        self.num_elems = size(x.shape)
+        return Tensor(self.shape, self.data_type)
+
+    def compile_and_simulate(
+        self,
+        pcb_module: Device,
+        compile_mode: str = "heuristic-XSAI",
+        residency: str = "cold_dram",
+        writeback_to_dram: bool = None,
+    ):
+        cm = pcb_module.compute_module
+        vu = cm.core.vector_unit
+
+        read_bytes = self.data_type.num_bytes(self.num_elems)
+        write_bytes = read_bytes
+        vlsu_bw = (
+            vu.l1d_bandwidth_per_cycle
+            if vu.l1d_bandwidth_per_cycle is not None
+            else cm.l2_bandwidth_per_cycle
+        )
+        l1d_io_cycles = ceil(
+            (read_bytes + write_bytes)
+            / min(vlsu_bw, cm.l1d_to_l2_bandwidth_per_cycle)
+        )
+
+        dram_bw_per_cycle = pcb_module.io_module.bandwidth / cm.clock_freq
+        l3_to_l2_cycles, dram_to_l3_cycles, l3_bytes, dram_bytes = (
+            calc_xsai_offchip_io_cycles(
+                read_bytes,
+                write_bytes,
+                cm,
+                dram_bw_per_cycle,
+                residency=residency,
+                writeback_to_dram=writeback_to_dram,
+            )
+        )
+
+        total_cycles = max(l1d_io_cycles, l3_to_l2_cycles, dram_to_l3_cycles)
+        self.best_cycle_count = total_cycles
+        self.best_latency = total_cycles / cm.clock_freq
+        self.latency = self.best_latency
+        self.breakdown = {
+            "op_type": "ContiguousCopy",
+            "shape": tuple(self.shape),
+            "total_cycles": total_cycles,
+            "latency_s": self.latency,
+            "vector_compute_cycles": 0,
+            "cast_cycles": 0,
+            "l1d_io_cycles": l1d_io_cycles,
+            "l3_to_l2_cycles": l3_to_l2_cycles,
+            "dram_to_l3_cycles": dram_to_l3_cycles,
+            "l3_moved_bytes": l3_bytes,
+            "dram_moved_bytes": dram_bytes,
+            "residency": residency,
+        }
+        return self.latency
+
+
+class SetRows(Operator):
+    """Indexed row scatter with optional dtype cast (GGML SET_ROWS), e.g. K/V cache write."""
+
+    def __init__(self, src_data_type: DataType, dst_data_type: DataType = None):
+        super().__init__(0, 0, 0, 0, src_data_type)
+        self.dst_data_type = (
+            dst_data_type if dst_data_type is not None else src_data_type
+        )
+        self.shape = None
+        self.num_elems = 0
+        self.num_indices = 0
+        self.index_word_size = 8  # i64 row indices in GGML SET_ROWS
+        self.breakdown = None
+
+    def __call__(self, src: Tensor, num_indices: int) -> None:
+        assert self.data_type == src.data_type
+        assert num_indices > 0
+        self.shape = src.shape
+        self.num_elems = size(src.shape)
+        self.num_indices = num_indices
+
+    def compile_and_simulate(
+        self,
+        pcb_module: Device,
+        compile_mode: str = "heuristic-XSAI",
+        residency: str = "cold_dram",
+        writeback_to_dram: bool = None,
+    ):
+        cm = pcb_module.compute_module
+        vu = cm.core.vector_unit
+
+        if self.data_type.name != self.dst_data_type.name:
+            cast_cycles = ceil(
+                self.num_elems / (vu.cvt_elems_per_cycle * cm.core_count)
+            )
+        else:
+            cast_cycles = 0
+
+        read_bytes = (
+            self.data_type.num_bytes(self.num_elems)
+            + self.num_indices * self.index_word_size
+        )
+        write_bytes = self.dst_data_type.num_bytes(self.num_elems)
+        vlsu_bw = (
+            vu.l1d_bandwidth_per_cycle
+            if vu.l1d_bandwidth_per_cycle is not None
+            else cm.l2_bandwidth_per_cycle
+        )
+        l1d_io_cycles = ceil(
+            (read_bytes + write_bytes)
+            / min(vlsu_bw, cm.l1d_to_l2_bandwidth_per_cycle)
+        )
+
+        dram_bw_per_cycle = pcb_module.io_module.bandwidth / cm.clock_freq
+        l3_to_l2_cycles, dram_to_l3_cycles, l3_bytes, dram_bytes = (
+            calc_xsai_offchip_io_cycles(
+                read_bytes,
+                write_bytes,
+                cm,
+                dram_bw_per_cycle,
+                residency=residency,
+                writeback_to_dram=writeback_to_dram,
+            )
+        )
+
+        total_cycles = max(
+            cast_cycles, l1d_io_cycles, l3_to_l2_cycles, dram_to_l3_cycles
+        )
+        self.best_cycle_count = total_cycles
+        self.best_latency = total_cycles / cm.clock_freq
+        self.latency = self.best_latency
+        self.breakdown = {
+            "op_type": "SetRows",
+            "shape": tuple(self.shape),
+            "num_indices": self.num_indices,
+            "total_cycles": total_cycles,
+            "latency_s": self.latency,
+            "vector_compute_cycles": cast_cycles,
+            "cast_cycles": cast_cycles,
             "l1d_io_cycles": l1d_io_cycles,
             "l3_to_l2_cycles": l3_to_l2_cycles,
             "dram_to_l3_cycles": dram_to_l3_cycles,

@@ -40,6 +40,7 @@ class VectorUnit:
         cvt_elems_per_cycle=None,
         l1d_size=None,
         l1d_bandwidth_per_cycle=None,
+        int8_mac_per_cycle=None,
     ):
         self.total_vector_flops_per_cycle = total_vector_flops_per_cycle
         self.word_size = word_size  # Byte
@@ -54,6 +55,11 @@ class VectorUnit:
             cvt_elems_per_cycle
             if cvt_elems_per_cycle is not None
             else vector_width * vector_count
+        )
+        self.int8_mac_per_cycle = (
+            int8_mac_per_cycle
+            if int8_mac_per_cycle is not None
+            else total_vector_flops_per_cycle * 2
         )
         self.l1d_size = int(l1d_size) if l1d_size is not None else None  # Byte
         self.l1d_bandwidth_per_cycle = l1d_bandwidth_per_cycle  # Byte/clock
@@ -80,6 +86,7 @@ class SystolicArray:
         pe_pipe_depth=0,
         input_data_type=None,
         output_data_type=None,
+        supported_data_types=None,
     ):
         self.array_height = array_height
         self.array_width = array_width
@@ -91,6 +98,40 @@ class SystolicArray:
         self.pe_pipe_depth = pe_pipe_depth
         self.input_data_type = input_data_type
         self.output_data_type = output_data_type
+        if supported_data_types is not None:
+            self.supported_data_types = dict(supported_data_types)
+        elif input_data_type is not None:
+            self.supported_data_types = {
+                input_data_type: output_data_type or input_data_type
+            }
+        else:
+            self.supported_data_types = {}
+
+    def resolve_precision(self, input_dtype_name: str):
+        """Resolve (compute_in_dtype, acc_dtype, in_ws, acc_ws, mac_per_cycle) for an operator precision."""
+        key = "int8" if input_dtype_name == "q8_0" else input_dtype_name
+        if self.supported_data_types:
+            if key not in self.supported_data_types:
+                raise ValueError(
+                    f"Operator input dtype '{input_dtype_name}' (resolved '{key}') is not in "
+                    f"SystolicArray.supported_data_types={list(self.supported_data_types.keys())}"
+                )
+            acc_name = self.supported_data_types[key]
+            in_ws = int(data_type_dict[key].word_size)
+            acc_ws = int(data_type_dict[acc_name].word_size)
+            mac_per_cyc = (
+                self.reduce_width_byte // in_ws
+                if self.reduce_width_byte is not None
+                else self.mac_per_cycle
+            )
+            return key, acc_name, in_ws, acc_ws, mac_per_cyc
+        return (
+            self.input_data_type or key,
+            self.output_data_type or key,
+            self.input_word_size,
+            self.output_word_size,
+            self.mac_per_cycle,
+        )
 
 
 systolic_array_dict = {
