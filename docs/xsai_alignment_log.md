@@ -6,6 +6,22 @@
 
 ---
 
+## [2026-12-07] 更新 MinimalMatrixConfig 3 层实测基线至 `XSAI-261203` `llama.cpp` 并重命名对比 CSV
+
+**改动总述**：以最新 Palladium Z1 上 `XSAI-261203` 运行 `llama.cpp`（`build: 4aefac05 (7922)`, `xsai-llama-run.log`）的 3 层实测数据替换原 FPGA 优化前基线。
+
+### 主要更新
+
+**基线数据更新（[ae/cls_test/test_qwen3_minimal_actual_compare.py]）**
+   * `BASELINE_RUN_META` 更新为 `xsai-261203-llama-3L`（`graphs=2, nodes=79`，总计 `812.191 M`，扣除 `embd 0.613 M` 后 78 个 Block 节点合计 `811.578 M`；`[AME_PROFILE]` 内部 `packed_total = 496.585 M`、`ame_tile_call = 38.466 M`）。
+   * `BASELINE_3L_BLOCK_ROWS` 全部 22 项算子/类别周期更新为最新实测值（3 层 78 节点合计 `811.579 M` vs ColdDRAM `serial 25.316 M` / `32.06x`，`async_dag 19.882 M` / `40.82x`；Q8 `ame_tile_call` `38.466 M` vs `MatrixIdeal 13.116 M` / `2.93x`）。
+
+```bash
+python ae/cls_test/test_qwen3_minimal_actual_compare.py --csv qwen3_0.6b_prefill_minimal_oracle_vs_actual.csv
+```
+
+---
+
 ## [2026-12-01] MinimalMatrixConfig 多精度、Q8_0 对齐与 26 个算子节点对比及双执行流异步调度
 
 **改动总述**：新增 `MinimalMatrixConfig`（同核 INT8 + BF16）硬件配置，对齐 `llama.cpp` Qwen3-0.6B `Q8_0` 非 FlashAttention 26 节点计算图与接口量化/反量化耗时，并引入 `matrix`（CUTE）与 `vector`（CPU/VPU）双执行流 `async_dag` 异步调度与共享总线带宽仲裁，支持与 XSAI RTL 在 FPGA 上的 3 层实测基线逐项对比及 CSV 导出。
@@ -31,10 +47,10 @@
    * `workloads/runner.py`：新增 `_schedule_async_dag_segment`，在 `"async_dag"` 模式下维护 CUTE 与 VPU 双异步队列，算子内启用 `node_ideal_cycles_pipelined` 流水，跨算子对重叠区间按共享 L3/DRAM 物理带宽做区间扫描仲裁（防止违背总线带宽上限）；CLI 新增 `--schedule-mode` 与 `--dram-bpc`（支持 FPGA 实测 `B/cyc` 校准）。
 
 5. **验证与基线对比**
-   * 新建 [ae/cls_test/test_qwen3_minimal_fpga_compare.py](../ae/cls_test/test_qwen3_minimal_fpga_compare.py)：严格对齐单次优化前 3 层诊断基线（78 个 Block 节点合计 `309.151 M` cycles），输出 ColdDRAM 下 `serial` 与 `async_dag` 两种调度的逐算子及端到端对比表（`309.153 M` vs `serial 25.316 M` / `async_dag 19.882 M`），并支持 `--csv` 与 `--dram-bpc`。
+   * 新建 [ae/cls_test/test_qwen3_minimal_fpga_compare.py](../ae/cls_test/test_qwen3_minimal_fpga_compare.py)：输出 ColdDRAM 下 `serial` 与 `async_dag` 两种调度的逐算子及端到端对比表，并支持 `--csv` 与 `--dram-bpc`（初始对齐原 3 层诊断基线 `309.153 M`，现已于 `2026-12-07` 更新为 `XSAI-261203` `llama.cpp` 基线 `811.579 M`）。
 
 ```bash
-python ae/cls_test/test_qwen3_minimal_fpga_compare.py --csv qwen3_0.6b_minimal_fpga_compare.csv
+python ae/cls_test/test_qwen3_minimal_fpga_compare.py --csv qwen3_0.6b_prefill_minimal_oracle_vs_actual.csv
 ```
 
 ---

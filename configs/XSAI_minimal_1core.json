@@ -68,8 +68,8 @@
         ],
         "io": {
             "process_node": "7nm",
-            "global_buffer_MB": 2,
-            "physical_global_buffer_MB": 2,
+            "global_buffer_MB": 0.5,
+            "physical_global_buffer_MB": 0.5,
             "global_buffer_bandwidth_per_cycle_byte": 256,
             "l2_loader_channel_mode": "legacy",
             "l2_per_loader_bandwidth_per_cycle_byte": 64,
